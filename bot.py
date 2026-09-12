@@ -9,29 +9,25 @@ import aiosqlite
 import discord
 from discord.ext import commands, tasks
 from discord.ext.commands import Context
-from dotenv import load_dotenv
 
+from config import (
+    CLIPS_PATH,
+    CONSOLE_LOG_LEVEL,
+    DB_PATH,
+    INVITE_LINK,
+    LOGS_PATH,
+    PREFIX,
+    RECORDINGS_PATH,
+    REQUIRED_ROLE_ID,
+    SCHEMA_PATH,
+    TOKEN,
+    VERSION,
+    ensure_directories,
+)
 from database import DatabaseManager
 from utils.reconnect import cap_reconnect_backoff
 
-load_dotenv()
-
-# Paths — override via .env; defaults work for both Windows direct-run and Docker.
-_BASE = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.getenv("DiscordVoiceDatabase_DB_PATH", os.path.join(_BASE, "data", "database.db"))
-RECORDINGS_PATH = os.getenv("DiscordVoiceDatabase_RECORDINGS_PATH", os.path.join(_BASE, "recordings"))
-CLIPS_PATH = os.getenv("DiscordVoiceDatabase_CLIPS_PATH", os.path.join(_BASE, "clips"))
-LOGS_PATH = os.path.join(_BASE, "logs")
-
-VERSION = os.getenv("DiscordVoiceDatabase_VERSION", "1.0.0")
-PREFIX = os.getenv("DiscordVoiceDatabase_PREFIX", "!")
-_role_id_str = os.getenv("DiscordVoiceDatabase_ROLE_ID", "")
-REQUIRED_ROLE_ID: int | None = int(_role_id_str) if _role_id_str.strip() else None
-
-os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-os.makedirs(RECORDINGS_PATH, exist_ok=True)
-os.makedirs(CLIPS_PATH, exist_ok=True)
-os.makedirs(LOGS_PATH, exist_ok=True)
+ensure_directories()
 
 
 # Only the intents actually used — excludes presences (heaviest), typing, reactions, bans.
@@ -92,8 +88,10 @@ class LoggingFormatter(logging.Formatter):
 logger = logging.getLogger("discord_bot")
 logger.setLevel(logging.DEBUG)
 
+# Console is capped; the rotating file handler still gets everything.
 console_handler = logging.StreamHandler()
 console_handler.setFormatter(LoggingFormatter())
+console_handler.setLevel(getattr(logging, CONSOLE_LOG_LEVEL, logging.INFO))
 
 # One rotating handler shared by all loggers, so disk usage stays capped.
 file_handler = logging.handlers.RotatingFileHandler(
@@ -129,17 +127,14 @@ class DiscordBot(commands.Bot):
         self.logger = logger
         self.database = None
         self.bot_prefix = PREFIX
-        self.invite_link = os.getenv("DiscordVoiceDatabase_INVITE_LINK", "")
+        self.invite_link = INVITE_LINK
         self.version = VERSION
         self.required_role_id = REQUIRED_ROLE_ID
 
     async def _init_schema(self, connection: aiosqlite.Connection) -> None:
         """Initialize database schema on the live connection."""
         self.logger.info("Initializing database schema...")
-        with open(
-            os.path.join(os.path.realpath(os.path.dirname(__file__)), "database", "schema.sql"),
-            encoding="utf-8",
-        ) as file:
+        with open(SCHEMA_PATH, encoding="utf-8") as file:
             await connection.executescript(file.read())
         await connection.commit()
 
@@ -213,7 +208,8 @@ class DiscordBot(commands.Bot):
     async def close(self) -> None:
         self.logger.info("Bot shutting down — closing database connection...")
         if self.database:
-            await self.database.connection.close()
+            await self.database.close()
+            self.database = None  # close() can be re-entered
             self.logger.info("Database connection closed")
         await super().close()
 
@@ -300,7 +296,16 @@ class DiscordBot(commands.Bot):
             raise error
 
 
-bot = DiscordBot()
-cap_reconnect_backoff(max_exp=5)
+def main() -> None:
+    if not TOKEN:
+        raise SystemExit(
+            "DiscordVoiceDatabase_TOKEN is not set. Copy .env.example to .env and "
+            "fill in the bot token, or export it in the environment."
+        )
+    bot = DiscordBot()
+    cap_reconnect_backoff(max_exp=5)
+    bot.run(TOKEN)
 
-bot.run(os.getenv("DiscordVoiceDatabase_TOKEN"))
+
+if __name__ == "__main__":
+    main()

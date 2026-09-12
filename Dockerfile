@@ -14,10 +14,11 @@ RUN python -m pip install --no-cache-dir -r requirements.txt
 
 COPY . /bot
 
-# Default paths inside container — override via environment or docker-compose
-ENV DB_PATH=/bot/data/database.db
-ENV RECORDINGS_PATH=/bot/recordings
-ENV CLIPS_PATH=/bot/clips
+# Default paths inside container — override via docker-compose.
+# The DiscordVoiceDatabase_ prefix is required; config.py reads nothing else.
+ENV DiscordVoiceDatabase_DB_PATH=/bot/data/database.db
+ENV DiscordVoiceDatabase_RECORDINGS_PATH=/bot/recordings
+ENV DiscordVoiceDatabase_CLIPS_PATH=/bot/clips
 
 # Create volume mount points
 RUN mkdir -p /bot/data /bot/recordings /bot/clips

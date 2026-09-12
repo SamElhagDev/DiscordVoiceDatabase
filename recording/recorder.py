@@ -20,6 +20,8 @@ import discord.opus as opus_mod
 from discord.ext import voice_recv
 from discord.ext.voice_recv.rtp import SilencePacket, FakePacket
 
+from config import REMUX_QUEUE_MAXSIZE
+
 try:
     import davey as _davey
 except ImportError:
@@ -45,10 +47,10 @@ class UserStream:
         self.segment_db_id = None
         self._has_data = False
 
-        # recordings/<guild_id>/<user_id>/<timestamp>.pcm
+        # recordings/<guild_id>/<user_id>/<timestamp>.pcm — paths only; this runs
+        # on the audio thread and under _streams_lock, so no syscalls here.
         ts_ms = int(self.start_ts * 1000)
         self.directory = os.path.join(base_path, str(guild_id), str(user_id))
-        os.makedirs(self.directory, exist_ok=True)
         self.pcm_path = os.path.join(self.directory, f"{ts_ms}.pcm")
         self.ogg_path = os.path.join(self.directory, f"{ts_ms}.ogg")
 
@@ -56,14 +58,20 @@ class UserStream:
         self._has_data = True
         self.buffer.write(data)
 
-    def flush_to_disk(self) -> str:
-        """Write buffer to PCM file and return the path."""
+    def flush_to_disk(self) -> str | None:
+        """Write buffer to PCM file and return the path, or None if empty.
+
+        Blocking (~11.5 MB for a 60s segment) — call via asyncio.to_thread.
+        """
         buf_size = self.buffer.tell()
         if buf_size == 0:
             logger.debug(f"UserStream flush: no data for user {self.user_id}")
             return None
+        os.makedirs(self.directory, exist_ok=True)
         with open(self.pcm_path, "wb") as f:
-            f.write(self.buffer.getvalue())
+            # getbuffer() avoids the full copy getvalue() would make; safe because
+            # the stream is swapped out of user_streams before we get here.
+            f.write(self.buffer.getbuffer())
         logger.debug(f"UserStream flush: wrote {buf_size} bytes to {self.pcm_path}")
         return self.pcm_path
 
@@ -418,7 +426,8 @@ class VoiceRecorder:
         self.consented_users: set[int] = set()
         self._running = False
         self._rotation_task: asyncio.Task = None
-        self._remux_queue: asyncio.Queue = asyncio.Queue()
+        # Bounded — each queued item also pins a .pcm file on disk.
+        self._remux_queue: asyncio.Queue = asyncio.Queue(maxsize=REMUX_QUEUE_MAXSIZE)
         self._remux_task: asyncio.Task = None
         self._last_packet_time: float = 0.0
 
@@ -551,8 +560,23 @@ class VoiceRecorder:
                         uid for uid, s in self.user_streams.items()
                         if s.elapsed >= self.segment_duration_sec
                     ]
-                for user_id in due:
-                    await self._rotate_user(user_id)
+                if not due:
+                    continue
+                # Concurrent so N speakers don't wait on N sequential disk writes.
+                results = await asyncio.gather(
+                    *(self._rotate_user(uid) for uid in due),
+                    return_exceptions=True,
+                )
+                # An escaping exception would kill the loop and stop rotation
+                # for the whole guild, silently.
+                for user_id, result in zip(due, results):
+                    if isinstance(result, asyncio.CancelledError):
+                        raise result
+                    if isinstance(result, Exception):
+                        logger.error(
+                            f"Segment rotation failed for user {user_id}: {result}",
+                            exc_info=result,
+                        )
         except asyncio.CancelledError:
             pass
 
@@ -575,9 +599,10 @@ class VoiceRecorder:
                     base_path=self.recordings_path,
                 )
 
-        # Flush outside the lock — disk I/O must not block packet ingestion.
+        # Off-thread: a blocking write here stalls the gateway heartbeat, which
+        # looks exactly like the bot dropping offline.
         rotate_start = time.time()
-        pcm_path = stream.flush_to_disk()
+        pcm_path = await asyncio.to_thread(stream.flush_to_disk)
         ogg_path = stream.ogg_path
         guild_id = stream.guild_id
         channel_id = stream.channel_id

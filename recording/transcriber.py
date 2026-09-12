@@ -11,18 +11,20 @@ import time
 
 from faster_whisper import WhisperModel
 
-logger = logging.getLogger("discord_bot")
+from config import TRANSCRIBE_QUEUE_MAXSIZE, WHISPER_MODEL as MODEL_SIZE
 
-MODEL_SIZE = os.getenv("WHISPER_MODEL", "tiny")
+logger = logging.getLogger("discord_bot")
 
 
 class Transcriber:
     def __init__(self, database):
         self.db = database
         self._model = None
-        self._queue: asyncio.Queue = asyncio.Queue()
+        self._queue: asyncio.Queue = asyncio.Queue(maxsize=TRANSCRIBE_QUEUE_MAXSIZE)
         self._task: asyncio.Task = None
         self._load_task: asyncio.Task = None
+        # One WhisperModel can't handle concurrent transcribe() calls.
+        self._model_lock = asyncio.Lock()
 
     def _load_model(self):
         if self._model is None:
@@ -55,6 +57,11 @@ class Transcriber:
         await self._queue.put((ogg_path, segment_id, audio_duration))
         logger.debug(f"Enqueued transcription: segment {segment_id} ({ogg_path}) — queue size: {self._queue.qsize()}")
 
+    async def transcribe(self, audio_path: str) -> str:
+        """Transcribe one file. Use this from async code, not transcribe_file."""
+        async with self._model_lock:
+            return await asyncio.to_thread(self.transcribe_file, audio_path)
+
     async def _worker(self):
         try:
             while True:
@@ -65,7 +72,7 @@ class Transcriber:
                         continue
                     logger.debug(f"Transcribing segment {segment_id}: {ogg_path}")
                     t0 = time.time()
-                    transcript = await asyncio.to_thread(self.transcribe_file, ogg_path)
+                    transcript = await self.transcribe(ogg_path)
                     duration = time.time() - t0
                     result = transcript.strip() if transcript and transcript.strip() else "Blank"
                     await self.db.set_segment_transcript(segment_id, result)

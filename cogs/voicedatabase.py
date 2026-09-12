@@ -16,6 +16,13 @@ from discord import app_commands
 from discord.ext import commands, tasks, voice_recv
 from discord.ext.commands import Context
 
+from config import (
+    CHIME_END,
+    CHIME_START,
+    CLIPS_PATH,
+    RECORDINGS_PATH,
+    RETENTION_DAYS,
+)
 from recording.recorder import VoiceRecorder
 from recording.retriever import ClipRetriever
 from recording.cleanup import SegmentCleanup
@@ -25,18 +32,11 @@ logger = logging.getLogger("discord_bot")
 
 EASTERN = ZoneInfo("America/New_York")
 
-RECORDINGS_PATH = os.getenv("DiscordVoiceDatabase_RECORDINGS_PATH", "recordings")
-CLIPS_PATH = os.getenv("DiscordVoiceDatabase_CLIPS_PATH", "clips")
-RETENTION_DAYS = int(os.getenv("DiscordVoiceDatabase_RETENTION_DAYS", "7"))
-
 # Maximum clip size we'll upload as a Discord attachment.
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 
-# Chime WAV files — played on recording start/stop and clip playback boundaries.
-# Paths are resolved relative to the project root (one level above this cog).
-_BOT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CHIME_START = os.path.join(_BOT_ROOT, "assets", "chimes", "start.wav")
-CHIME_END   = os.path.join(_BOT_ROOT, "assets", "chimes", "end.wav")
+# Segments between /transcribe progress edits — one per segment is a lot of HTTP.
+TRANSCRIBE_PROGRESS_EVERY = 10
 
 async def _play_chime(vc: discord.VoiceClient, path: str) -> None:
     """Play a short WAV chime on *vc* and await its completion."""
@@ -75,13 +75,22 @@ class VoiceDatabase(commands.Cog, name="voicedatabase"):
         # Serializes recorder create/destroy so the auto-rejoin loop, voice-state
         # listener, and commands can't race on self.recorders.
         self._guild_locks: dict[int, asyncio.Lock] = {}
+        # Separate lock: a clip plays for minutes and must not block /record.
+        self._playback_locks: dict[int, asyncio.Lock] = {}
 
-    def _guild_lock(self, guild_id: int) -> asyncio.Lock:
-        lock = self._guild_locks.get(guild_id)
+    @staticmethod
+    def _lock_for(locks: dict[int, asyncio.Lock], guild_id: int) -> asyncio.Lock:
+        lock = locks.get(guild_id)
         if lock is None:
             lock = asyncio.Lock()
-            self._guild_locks[guild_id] = lock
+            locks[guild_id] = lock
         return lock
+
+    def _guild_lock(self, guild_id: int) -> asyncio.Lock:
+        return self._lock_for(self._guild_locks, guild_id)
+
+    def _playback_lock(self, guild_id: int) -> asyncio.Lock:
+        return self._lock_for(self._playback_locks, guild_id)
 
     async def cog_load(self):
         """Start the retriever, cleanup, transcriber, and auto-rejoin loop."""
@@ -245,7 +254,24 @@ class VoiceDatabase(commands.Cog, name="voicedatabase"):
 
         Returns None on success, or an error message string on failure.
         Always deletes clip_path when done.
+
+        Serialised per guild: concurrently, the second caller's vc.stop() fires
+        the first caller's after_play, running its teardown under the live clip.
         """
+        async with self._playback_lock(guild.id):
+            return await self._play_audio_locked(
+                guild, voice_channel, clip_path, timeout=timeout
+            )
+
+    async def _play_audio_locked(
+        self,
+        guild: discord.Guild,
+        voice_channel: discord.VoiceChannel,
+        clip_path: str,
+        *,
+        timeout: float = 300.0,
+    ) -> str | None:
+        """Body of _play_audio_in_voice. Assumes the guild's playback lock is held."""
         recorder = self.recorders.get(guild.id)
         is_recording = recorder is not None
         joined_for_playback = False
@@ -347,6 +373,78 @@ class VoiceDatabase(commands.Cog, name="voicedatabase"):
             file=discord.File(clip_path, filename=os.path.basename(clip_path)),
         )
         self._cleanup_file(clip_path)
+
+    async def _open_clip_menu(
+        self,
+        context: Context,
+        user: discord.User,
+        date: str | None,
+        end_date: str | None,
+        *,
+        mode: str,
+        query: str | None = None,
+    ) -> None:
+        """Shared body for the six segment-browsing commands.
+
+        Passing *query* (even empty) selects the transcript-search variant.
+        """
+        searching = query is not None
+        try:
+            if searching:
+                start_ts, end_ts, date_label, query = self._parse_search_date_range(
+                    date, end_date, query
+                )
+            else:
+                start_ts, end_ts, date_label = self._parse_date_range(date, end_date)
+        except ValueError as e:
+            await context.send(embed=discord.Embed(description=str(e), color=0xED4245))
+            return
+
+        if searching and not query:
+            await context.send(
+                embed=discord.Embed(description="Please provide a search query.", color=0xED4245)
+            )
+            return
+
+        if searching:
+            # The SQL already excludes NULL/''/'Blank', so no filtering needed.
+            segments = await self.bot.database.search_segments_by_transcript(
+                user_id=user.id, start_ts=start_ts, end_ts=end_ts,
+                query=query, guild_id=context.guild.id,
+            )
+            found = len(segments)
+            menu_label = f"{date_label} — \"{query}\""
+            empty = (
+                f"No results for **\"{query}\"** in {user.mention}'s "
+                f"recordings on {date_label}."
+            )
+        else:
+            all_segments = await self.bot.database.get_segments_in_range(
+                user_id=user.id, start_ts=start_ts, end_ts=end_ts, guild_id=context.guild.id,
+            )
+            segments = self._filter_blank_segments(all_segments)
+            found = len(all_segments)
+            menu_label = date_label
+            empty = (
+                f"No recordings with voice activity found for "
+                f"{user.mention} on {date_label}."
+            )
+
+        command = context.command.qualified_name if context.command else "clipmenu"
+        logger.info(
+            f"/{command}: user={user.id} date={date_label} mode={mode} — "
+            f"{found} total, {len(segments)} after filter"
+        )
+
+        if not segments:
+            await context.send(embed=discord.Embed(description=empty, color=0xFEE75C))
+            return
+
+        view = _ClipSelectView(
+            cog=self, segments=segments, target_user=user,
+            invoker_id=context.author.id, date=menu_label, mode=mode,
+        )
+        view.message = await context.send(embed=view.build_embed(), view=view)
 
     # ── Participation commands ──────────────────────────────────────────
 
@@ -547,34 +645,7 @@ class VoiceDatabase(commands.Cog, name="voicedatabase"):
         date: str = None,
         end_date: str = None,
     ) -> None:
-        try:
-            start_ts, end_ts, date_label = self._parse_date_range(date, end_date)
-        except ValueError as e:
-            await context.send(embed=discord.Embed(description=str(e), color=0xED4245))
-            return
-
-        all_segments = await self.bot.database.get_segments_in_range(
-            user_id=user.id, start_ts=start_ts, end_ts=end_ts, guild_id=context.guild.id,
-        )
-        segments = self._filter_blank_segments(all_segments)
-
-        logger.info(f"/clip: user={user.id} date={date_label} — {len(all_segments)} total, {len(segments)} after filter")
-
-        if not segments:
-            await context.send(
-                embed=discord.Embed(
-                    description=f"No recordings found for {user.mention} on {date_label}.",
-                    color=0xFEE75C,
-                )
-            )
-            return
-
-        view = _ClipSelectView(
-            cog=self, segments=segments, target_user=user,
-            invoker_id=context.author.id, date=date_label, mode="download",
-        )
-        embed = view.build_embed()
-        view.message = await context.send(embed=embed, view=view)
+        await self._open_clip_menu(context, user, date, end_date, mode="download")
 
     @commands.hybrid_command(
         name="transcribe",
@@ -586,6 +657,7 @@ class VoiceDatabase(commands.Cog, name="voicedatabase"):
             await context.send(embed=discord.Embed(description="Transcription service is not running.", color=0xED4245))
             return
 
+        await context.defer()
         segments = await self.bot.database.get_untranscribed_segments(guild_id=context.guild.id)
         valid = [(seg_id, fp) for seg_id, fp in segments if fp and os.path.exists(fp)]
         logger.info(f"/transcribe: {len(segments)} untranscribed, {len(valid)} with files on disk")
@@ -603,7 +675,9 @@ class VoiceDatabase(commands.Cog, name="voicedatabase"):
         done = 0
         for seg_id, file_path in valid:
             try:
-                transcript = await asyncio.to_thread(self.transcriber.transcribe_file, file_path)
+                # transcribe() holds the model lock; the background worker may
+                # be mid-decode on the same WhisperModel.
+                transcript = await self.transcriber.transcribe(file_path)
             except Exception as e:
                 logger.error(f"Backfill transcription failed for segment {seg_id}: {e}")
                 transcript = ""
@@ -612,12 +686,13 @@ class VoiceDatabase(commands.Cog, name="voicedatabase"):
             await self.bot.database.set_segment_transcript(seg_id, result)
             done += 1
 
-            preview = result[:120] + ("..." if len(result) > 120 else "")
-            await progress_msg.edit(embed=discord.Embed(
-                title="📝 Transcribing...",
-                description=f"**{done} / {total}** complete\n\n`Segment {seg_id}` — *{preview}*",
-                color=0x5865F2,
-            ))
+            if done % TRANSCRIBE_PROGRESS_EVERY == 0 and done != total:
+                preview = result[:120] + ("..." if len(result) > 120 else "")
+                await progress_msg.edit(embed=discord.Embed(
+                    title="📝 Transcribing...",
+                    description=f"**{done} / {total}** complete\n\n`Segment {seg_id}` — *{preview}*",
+                    color=0x5865F2,
+                ))
 
         await progress_msg.edit(embed=discord.Embed(
             title="✅ Transcription Complete",
@@ -641,34 +716,7 @@ class VoiceDatabase(commands.Cog, name="voicedatabase"):
         date: str = None,
         end_date: str = None,
     ) -> None:
-        try:
-            start_ts, end_ts, date_label = self._parse_date_range(date, end_date)
-        except ValueError as e:
-            await context.send(embed=discord.Embed(description=str(e), color=0xED4245))
-            return
-
-        all_segments = await self.bot.database.get_segments_in_range(
-            user_id=user.id, start_ts=start_ts, end_ts=end_ts, guild_id=context.guild.id,
-        )
-        segments = self._filter_blank_segments(all_segments)
-
-        logger.info(f"/listclips: user={user.id} date={date_label} — {len(all_segments)} total, {len(segments)} after filter")
-
-        if not segments:
-            await context.send(
-                embed=discord.Embed(
-                    description=f"No recordings with voice activity found for {user.mention} on {date_label}.",
-                    color=0xFEE75C,
-                )
-            )
-            return
-
-        view = _ClipSelectView(
-            cog=self, segments=segments, target_user=user,
-            invoker_id=context.author.id, date=date_label,
-        )
-        embed = view.build_embed()
-        view.message = await context.send(embed=embed, view=view)
+        await self._open_clip_menu(context, user, date, end_date, mode="play")
 
     @commands.hybrid_command(
         name="listtext",
@@ -686,34 +734,7 @@ class VoiceDatabase(commands.Cog, name="voicedatabase"):
         date: str = None,
         end_date: str = None,
     ) -> None:
-        try:
-            start_ts, end_ts, date_label = self._parse_date_range(date, end_date)
-        except ValueError as e:
-            await context.send(embed=discord.Embed(description=str(e), color=0xED4245))
-            return
-
-        all_segments = await self.bot.database.get_segments_in_range(
-            user_id=user.id, start_ts=start_ts, end_ts=end_ts, guild_id=context.guild.id,
-        )
-        segments = self._filter_blank_segments(all_segments)
-
-        logger.info(f"/listtext: user={user.id} date={date_label} — {len(all_segments)} total, {len(segments)} after filter")
-
-        if not segments:
-            await context.send(
-                embed=discord.Embed(
-                    description=f"No recordings with voice activity found for {user.mention} on {date_label}.",
-                    color=0xFEE75C,
-                )
-            )
-            return
-
-        view = _ClipSelectView(
-            cog=self, segments=segments, target_user=user,
-            invoker_id=context.author.id, date=date_label, mode="text",
-        )
-        embed = view.build_embed()
-        view.message = await context.send(embed=embed, view=view)
+        await self._open_clip_menu(context, user, date, end_date, mode="text")
 
     @commands.hybrid_command(
         name="search",
@@ -734,39 +755,7 @@ class VoiceDatabase(commands.Cog, name="voicedatabase"):
         *,
         query: str = "",
     ) -> None:
-        try:
-            start_ts, end_ts, date_label, query = self._parse_search_date_range(date, end_date, query)
-        except ValueError as e:
-            await context.send(embed=discord.Embed(description=str(e), color=0xED4245))
-            return
-
-        if not query:
-            await context.send(
-                embed=discord.Embed(description="Please provide a search query.", color=0xED4245)
-            )
-            return
-
-        segments = await self.bot.database.search_segments_by_transcript(
-            user_id=user.id, start_ts=start_ts, end_ts=end_ts, query=query, guild_id=context.guild.id,
-        )
-
-        logger.info(f"/search: user={user.id} date={date_label} query=\"{query}\" — {len(segments)} result(s)")
-
-        if not segments:
-            await context.send(
-                embed=discord.Embed(
-                    description=f"No results for **\"{query}\"** in {user.mention}'s recordings on {date_label}.",
-                    color=0xFEE75C,
-                )
-            )
-            return
-
-        view = _ClipSelectView(
-            cog=self, segments=segments, target_user=user,
-            invoker_id=context.author.id, date=f"{date_label} — \"{query}\"",
-        )
-        embed = view.build_embed()
-        view.message = await context.send(embed=embed, view=view)
+        await self._open_clip_menu(context, user, date, end_date, mode="play", query=query)
 
     @commands.hybrid_command(
         name="searchtext",
@@ -787,40 +776,7 @@ class VoiceDatabase(commands.Cog, name="voicedatabase"):
         *,
         query: str = "",
     ) -> None:
-        try:
-            start_ts, end_ts, date_label, query = self._parse_search_date_range(date, end_date, query)
-        except ValueError as e:
-            await context.send(embed=discord.Embed(description=str(e), color=0xED4245))
-            return
-
-        if not query:
-            await context.send(
-                embed=discord.Embed(description="Please provide a search query.", color=0xED4245)
-            )
-            return
-
-        segments = await self.bot.database.search_segments_by_transcript(
-            user_id=user.id, start_ts=start_ts, end_ts=end_ts, query=query, guild_id=context.guild.id,
-        )
-
-        logger.info(f"/searchtext: user={user.id} date={date_label} query=\"{query}\" — {len(segments)} result(s)")
-
-        if not segments:
-            await context.send(
-                embed=discord.Embed(
-                    description=f"No results for **\"{query}\"** in {user.mention}'s recordings on {date_label}.",
-                    color=0xFEE75C,
-                )
-            )
-            return
-
-        view = _ClipSelectView(
-            cog=self, segments=segments, target_user=user,
-            invoker_id=context.author.id, date=f"{date_label} — \"{query}\"",
-            mode="text",
-        )
-        embed = view.build_embed()
-        view.message = await context.send(embed=embed, view=view)
+        await self._open_clip_menu(context, user, date, end_date, mode="text", query=query)
 
     @commands.hybrid_command(
         name="searchclips",
@@ -841,40 +797,7 @@ class VoiceDatabase(commands.Cog, name="voicedatabase"):
         *,
         query: str = "",
     ) -> None:
-        try:
-            start_ts, end_ts, date_label, query = self._parse_search_date_range(date, end_date, query)
-        except ValueError as e:
-            await context.send(embed=discord.Embed(description=str(e), color=0xED4245))
-            return
-
-        if not query:
-            await context.send(
-                embed=discord.Embed(description="Please provide a search query.", color=0xED4245)
-            )
-            return
-
-        segments = await self.bot.database.search_segments_by_transcript(
-            user_id=user.id, start_ts=start_ts, end_ts=end_ts, query=query, guild_id=context.guild.id,
-        )
-
-        logger.info(f"/searchclips: user={user.id} date={date_label} query=\"{query}\" — {len(segments)} result(s)")
-
-        if not segments:
-            await context.send(
-                embed=discord.Embed(
-                    description=f"No results for **\"{query}\"** in {user.mention}'s recordings on {date_label}.",
-                    color=0xFEE75C,
-                )
-            )
-            return
-
-        view = _ClipSelectView(
-            cog=self, segments=segments, target_user=user,
-            invoker_id=context.author.id, date=f"{date_label} — \"{query}\"",
-            mode="download",
-        )
-        embed = view.build_embed()
-        view.message = await context.send(embed=embed, view=view)
+        await self._open_clip_menu(context, user, date, end_date, mode="download", query=query)
 
     async def _open_favorites(self, context: Context, mode: str) -> None:
         favs = await self.bot.database.get_favorites(context.author.id, context.guild.id)
@@ -899,10 +822,10 @@ class VoiceDatabase(commands.Cog, name="voicedatabase"):
         await self._open_favorites(context, mode="download")
 
     @commands.hybrid_command(
-        name="favoriteslist",
+        name="favoritesplay",
         description="Browse your saved favorites and play one in voice chat.",
     )
-    async def favorites_list(self, context: Context) -> None:
+    async def favorites_play(self, context: Context) -> None:
         await self._open_favorites(context, mode="play")
 
     @commands.hybrid_command(
@@ -1398,7 +1321,13 @@ async def _report_modal_error(interaction: discord.Interaction, error: Exception
         logger.debug(f"Could not deliver modal error to user: {e}")
 
 
-class _PlayModal(discord.ui.Modal, title="Play Clip"):
+class _ClipModalBase(discord.ui.Modal):
+    """Shared inputs and validation for the play/download/favorite modals.
+
+    Subclasses supply title= and on_submit; the base has no title so it can't
+    be instantiated on its own.
+    """
+
     duration = discord.ui.TextInput(
         label="Duration (minutes)",
         placeholder="e.g. 5",
@@ -1407,7 +1336,7 @@ class _PlayModal(discord.ui.Modal, title="Play Clip"):
     )
     start_offset = discord.ui.TextInput(
         label="Start offset from segment start (minutes)",
-        placeholder="0 = play from beginning",
+        placeholder="0 = from beginning",
         required=False,
         default="0",
         max_length=3,
@@ -1420,22 +1349,41 @@ class _PlayModal(discord.ui.Modal, title="Play Clip"):
         self.target_user = target_user
         self.duration.default = default_duration
 
-    async def on_submit(self, interaction: discord.Interaction):
+    async def _parse_inputs(self, interaction: discord.Interaction) -> tuple[int, int] | None:
+        """Return (duration_minutes, offset_minutes), or None if already rejected."""
         try:
             duration_minutes = int(self.duration.value)
         except ValueError:
             await interaction.response.send_message("Duration must be a number.", ephemeral=True)
-            return
+            return None
 
         try:
             offset_minutes = int(self.start_offset.value or "0")
         except ValueError:
             await interaction.response.send_message("Offset must be a number.", ephemeral=True)
-            return
+            return None
 
         if duration_minutes < 1 or duration_minutes > 60:
             await interaction.response.send_message("Duration must be between 1 and 60.", ephemeral=True)
+            return None
+
+        return duration_minutes, offset_minutes
+
+    def _clip_start(self, offset_minutes: int = 0) -> datetime:
+        """Anchor segment start, plus the requested offset."""
+        return datetime.fromtimestamp(self.seg[4] + (offset_minutes * 60), tz=EASTERN)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception):
+        logger.error(f"{type(self).__name__} error: {error}", exc_info=True)
+        await _report_modal_error(interaction, error)
+
+
+class _PlayModal(_ClipModalBase, title="Play Clip"):
+    async def on_submit(self, interaction: discord.Interaction):
+        parsed = await self._parse_inputs(interaction)
+        if parsed is None:
             return
+        duration_minutes, offset_minutes = parsed
 
         await interaction.response.defer()
 
@@ -1454,11 +1402,9 @@ class _PlayModal(discord.ui.Modal, title="Play Clip"):
             )
             return
 
-        start_time = datetime.fromtimestamp(self.seg[4], tz=EASTERN)
-
         clip_path = await self.cog.retriever.retrieve_clip(
             user_id=self.target_user.id,
-            start_time=start_time,
+            start_time=self._clip_start(),
             duration_minutes=duration_minutes,
             guild_id=guild.id,
             anchor_seg=self.seg,
@@ -1476,8 +1422,7 @@ class _PlayModal(discord.ui.Modal, title="Play Clip"):
             )
             return
 
-        play_from = datetime.fromtimestamp(self.seg[4] + (offset_minutes * 60), tz=EASTERN)
-        start_str = play_from.strftime("%I:%M %p")
+        start_str = self._clip_start(offset_minutes).strftime("%I:%M %p")
         logger.info(
             f"PlayModal: starting playback seg={self.seg[0]} user={self.target_user.id} "
             f"at {start_str} ({duration_minutes} min)"
@@ -1497,57 +1442,19 @@ class _PlayModal(discord.ui.Modal, title="Play Clip"):
                 ephemeral=True,
             )
 
-    async def on_error(self, interaction: discord.Interaction, error: Exception):
-        logger.error(f"PlayModal error: {error}", exc_info=True)
-        await _report_modal_error(interaction, error)
 
-
-class _DownloadModal(discord.ui.Modal, title="Download Clip"):
-    duration = discord.ui.TextInput(
-        label="Duration (minutes)",
-        placeholder="e.g. 5",
-        required=True,
-        max_length=3,
-    )
-    start_offset = discord.ui.TextInput(
-        label="Start offset from segment start (minutes)",
-        placeholder="0 = from beginning",
-        required=False,
-        default="0",
-        max_length=3,
-    )
-
-    def __init__(self, cog, seg, target_user, default_duration):
-        super().__init__()
-        self.cog = cog
-        self.seg = seg
-        self.target_user = target_user
-        self.duration.default = default_duration
-
+class _DownloadModal(_ClipModalBase, title="Download Clip"):
     async def on_submit(self, interaction: discord.Interaction):
-        try:
-            duration_minutes = int(self.duration.value)
-        except ValueError:
-            await interaction.response.send_message("Duration must be a number.", ephemeral=True)
+        parsed = await self._parse_inputs(interaction)
+        if parsed is None:
             return
-
-        try:
-            offset_minutes = int(self.start_offset.value or "0")
-        except ValueError:
-            await interaction.response.send_message("Offset must be a number.", ephemeral=True)
-            return
-
-        if duration_minutes < 1 or duration_minutes > 60:
-            await interaction.response.send_message("Duration must be between 1 and 60.", ephemeral=True)
-            return
+        duration_minutes, offset_minutes = parsed
 
         await interaction.response.defer()
 
-        start_time = datetime.fromtimestamp(self.seg[4], tz=EASTERN)
-
         clip_path = await self.cog.retriever.retrieve_clip(
             user_id=self.target_user.id,
-            start_time=start_time,
+            start_time=self._clip_start(),
             duration_minutes=duration_minutes,
             guild_id=interaction.guild.id,
             anchor_seg=self.seg,
@@ -1565,8 +1472,7 @@ class _DownloadModal(discord.ui.Modal, title="Download Clip"):
             )
             return
 
-        play_from = datetime.fromtimestamp(self.seg[4] + (offset_minutes * 60), tz=EASTERN)
-        start_str = play_from.strftime("%I:%M %p")
+        start_str = self._clip_start(offset_minutes).strftime("%I:%M %p")
         logger.info(f"DownloadModal: Sending clip for user {self.target_user.id} at {start_str} ({duration_minutes} min)")
         embed = discord.Embed(
             title="Audio Clip Retrieved",
@@ -1575,53 +1481,19 @@ class _DownloadModal(discord.ui.Modal, title="Download Clip"):
         )
         await self.cog._deliver_clip_file(interaction, clip_path, embed)
 
-    async def on_error(self, interaction: discord.Interaction, error: Exception):
-        logger.error(f"DownloadModal error: {error}", exc_info=True)
-        await _report_modal_error(interaction, error)
 
-
-class _FavoriteModal(discord.ui.Modal, title="Add to Favorites"):
-    duration = discord.ui.TextInput(
-        label="Duration (minutes)",
-        placeholder="e.g. 5",
-        required=True,
-        max_length=3,
-    )
-    start_offset = discord.ui.TextInput(
-        label="Start offset from segment start (minutes)",
-        placeholder="0 = from beginning",
-        required=False,
-        default="0",
-        max_length=3,
-    )
-
+class _FavoriteModal(_ClipModalBase, title="Add to Favorites"):
     def __init__(self, cog, owner_id, seg, target_user, default_duration):
-        super().__init__()
-        self.cog = cog
+        super().__init__(cog, seg, target_user, default_duration)
         self.owner_id = owner_id
-        self.seg = seg
-        self.target_user = target_user
-        self.duration.default = default_duration
 
     async def on_submit(self, interaction: discord.Interaction):
-        try:
-            duration_minutes = int(self.duration.value)
-        except ValueError:
-            await interaction.response.send_message("Duration must be a number.", ephemeral=True)
+        parsed = await self._parse_inputs(interaction)
+        if parsed is None:
             return
+        duration_minutes, offset_minutes = parsed
 
-        try:
-            offset_minutes = int(self.start_offset.value or "0")
-        except ValueError:
-            await interaction.response.send_message("Offset must be a number.", ephemeral=True)
-            return
-
-        if duration_minutes < 1 or duration_minutes > 60:
-            await interaction.response.send_message("Duration must be between 1 and 60.", ephemeral=True)
-            return
-
-        start_dt = datetime.fromtimestamp(self.seg[4], tz=EASTERN)
-        time_str = start_dt.strftime("%Y-%m-%d %I:%M %p")
+        time_str = self._clip_start().strftime("%Y-%m-%d %I:%M %p")
         transcript = self.seg[8] if len(self.seg) > 8 and self.seg[8] and self.seg[8] != "Blank" else None
         snippet = f" — {transcript[:60]}" if transcript else ""
         label = f"{self.target_user.display_name} · {time_str}{snippet}"
@@ -1653,10 +1525,6 @@ class _FavoriteModal(discord.ui.Modal, title="Add to Favorites"):
                 ),
                 ephemeral=True,
             )
-
-    async def on_error(self, interaction: discord.Interaction, error: Exception):
-        logger.error(f"FavoriteModal error: {error}", exc_info=True)
-        await _report_modal_error(interaction, error)
 
 
 class _PaginatedSelectView(discord.ui.View):

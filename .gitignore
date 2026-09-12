@@ -140,8 +140,14 @@ cython_debug/
 # PyCharm IDEA
 .idea/*
 
-# SQLITE database
+# Visual Studio / VS Code local state
+.vs/
+.vscode/
+
+# SQLITE database (-shm/-wal sidecars need their own entries)
 *.db
+*.db-shm
+*.db-wal
 
 # Log file
 discord.log

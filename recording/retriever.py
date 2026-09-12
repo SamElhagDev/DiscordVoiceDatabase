@@ -7,12 +7,17 @@ import asyncio
 import logging
 import os
 import subprocess
+import uuid
 from datetime import datetime
 
 logger = logging.getLogger("discord_bot")
 
 # An OGG header with no audio is ~137 bytes — anything under this is silence.
 MIN_CLIP_SIZE = 1024
+
+# _purge_stale_clips only deletes files matching this, so a misconfigured
+# CLIPS_PATH can't wipe anything we didn't create.
+CLIP_PREFIX = "clip_"
 
 
 class ClipRetriever:
@@ -34,6 +39,8 @@ class ClipRetriever:
         except OSError:
             return
         for name in entries:
+            if not (name.startswith(CLIP_PREFIX) and name.endswith(".ogg")):
+                continue
             path = os.path.join(self.output_path, name)
             if os.path.isfile(path):
                 try:
@@ -123,61 +130,48 @@ class ClipRetriever:
             )
             return None
 
+        # Unique suffix — clips are deleted after delivery, so a shared name lets
+        # one request remove a file another is still uploading.
         ts_str = start_time.strftime("%Y%m%d_%H%M%S")
         output_file = os.path.join(
-            self.output_path, f"clip_{user_id}_{ts_str}_{duration_minutes}m.ogg"
+            self.output_path,
+            f"{CLIP_PREFIX}{user_id}_{ts_str}_{duration_minutes}m_{uuid.uuid4().hex[:8]}.ogg",
         )
 
-        # Trim offset: with an anchor it's the user's requested skip, already in
-        # seconds; without one it comes from the timestamp difference.
+        # With an anchor the offset is the user's requested skip; without one it
+        # comes from the timestamp difference. For a single segment, first and
+        # last are the same row.
+        first_start = valid_segments[0][4]
+        last_end = valid_segments[-1][5] if valid_segments[-1][5] is not None else end_ts
+        available = last_end - first_start
+
+        if anchor_seg is not None:
+            trim_start = round(offset_sec, 3)
+        else:
+            trim_start = round(max(0.0, start_ts - first_start), 3)
+
+        if trim_start >= available:
+            logger.warning(
+                f"Trim offset {trim_start:.1f}s >= available audio {available:.1f}s — "
+                f"resetting to 0"
+            )
+            trim_start = 0.0
+        trim_duration = duration_minutes * 60
+
         if len(valid_segments) == 1:
-            seg = valid_segments[0]
-            seg_start_ts = seg[4]
-            seg_end_ts = seg[5] if seg[5] is not None else end_ts
-            seg_duration = seg_end_ts - seg_start_ts
-
-            if anchor_seg is not None:
-                trim_start = round(offset_sec, 3)
-            else:
-                trim_start = round(max(0.0, start_ts - seg_start_ts), 3)
-
-            if trim_start >= seg_duration:
-                logger.warning(
-                    f"Trim offset {trim_start:.1f}s >= segment duration {seg_duration:.1f}s — "
-                    f"resetting to 0"
-                )
-                trim_start = 0.0
-            trim_duration = duration_minutes * 60
-
+            input_path = valid_segments[0][6]
             logger.debug(
-                f"Trimming single segment: {seg[6]} "
-                f"(offset={trim_start}s, dur={trim_duration}s, seg_dur={seg_duration:.1f}s)"
+                f"Trimming single segment: {input_path} "
+                f"(offset={trim_start}s, dur={trim_duration}s, seg_dur={available:.1f}s)"
             )
             await asyncio.to_thread(
-                self._trim_single, seg[6], output_file, trim_start, trim_duration
+                self._trim_single, input_path, output_file, trim_start, trim_duration
             )
         else:
-            first_seg_start = valid_segments[0][4]
-            last_seg_end = valid_segments[-1][5] if valid_segments[-1][5] is not None else end_ts
-            total_duration = last_seg_end - first_seg_start
-
-            if anchor_seg is not None:
-                trim_start = round(offset_sec, 3)
-            else:
-                trim_start = round(max(0.0, start_ts - first_seg_start), 3)
-
-            if trim_start >= total_duration:
-                logger.warning(
-                    f"Trim offset {trim_start:.1f}s >= total audio {total_duration:.1f}s — "
-                    f"resetting to 0"
-                )
-                trim_start = 0.0
-            trim_duration = duration_minutes * 60
-
             file_list = [seg[6] for seg in valid_segments]
             logger.debug(
                 f"Concatenating {len(file_list)} segments "
-                f"(offset={trim_start}s, dur={trim_duration}s, total_audio={total_duration:.1f}s)"
+                f"(offset={trim_start}s, dur={trim_duration}s, total_audio={available:.1f}s)"
             )
             await asyncio.to_thread(
                 self._concat_and_trim, file_list, output_file, trim_start, trim_duration
@@ -254,7 +248,8 @@ class ClipRetriever:
             normalized = []
             for f in file_list:
                 if f.endswith(".pcm"):
-                    tmp_ogg = os.path.splitext(f)[0] + "_tmp.ogg"
+                    # Unique — two requests can normalise the same .pcm at once.
+                    tmp_ogg = f"{os.path.splitext(f)[0]}_tmp_{uuid.uuid4().hex[:8]}.ogg"
                     cmd = [
                         "ffmpeg", "-y", "-loglevel", "error",
                         "-f", "s16le", "-ar", "48000", "-ac", "2",

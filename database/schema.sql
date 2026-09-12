@@ -15,7 +15,9 @@ CREATE TABLE IF NOT EXISTS `segments` (
     start_ts REAL NOT NULL,
     end_ts REAL,
     file_path TEXT NOT NULL,
-    file_size INTEGER DEFAULT 0
+    file_size INTEGER DEFAULT 0,
+    -- bot.py's ALTER TABLE migration still covers databases predating this column.
+    transcript TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_segments_user_ts ON segments(user_id, start_ts, end_ts);
@@ -55,4 +57,7 @@ CREATE TABLE IF NOT EXISTS `favorites` (
 );
 
 CREATE INDEX IF NOT EXISTS idx_favorites_user ON favorites(user_id, guild_id, created_at);
+
+-- Hourly retention cleanup deletes favorites by segment_id.
+CREATE INDEX IF NOT EXISTS idx_favorites_segment ON favorites(segment_id);
 

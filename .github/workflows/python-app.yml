@@ -45,6 +45,13 @@ jobs:
           flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
           flake8 . --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
 
+      # Blocking — everything below this point deploys to the live bot.
+      - name: Run tests
+        run: python -m pytest tests -q
+
+      - name: Verify reconnect backoff cap
+        run: python scripts/verify_backoff.py
+
       - name: Ensure ffmpeg is available
         shell: powershell
         run: |

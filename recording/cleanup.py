@@ -6,10 +6,17 @@ import asyncio
 import logging
 import os
 
+from config import RECORDINGS_PATH
+
 logger = logging.getLogger("discord_bot")
 
 
-RECORDINGS_PATH = os.path.abspath(os.getenv("DiscordVoiceDatabase_RECORDINGS_PATH", "recordings"))
+def _remove_if_present(path: str) -> None:
+    """Delete *path*, tolerating its absence."""
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
 
 
 class SegmentCleanup:
@@ -39,32 +46,35 @@ class SegmentCleanup:
         except asyncio.CancelledError:
             logger.debug("Cleanup loop cancelled")
 
+    @staticmethod
+    def _prune_empty_dirs(directory: str) -> None:
+        """Remove empty directories up to, but not including, RECORDINGS_PATH.
+
+        Stops on containment rather than equality: a path from outside the tree
+        would never match the root and the walk would climb past it.
+        """
+        root = os.path.abspath(RECORDINGS_PATH)
+        parent = os.path.abspath(directory)
+        while parent != root and parent.startswith(root + os.sep):
+            try:
+                os.rmdir(parent)
+            except OSError:
+                return  # not empty
+            parent = os.path.dirname(parent)
+
     async def _run_cleanup(self):
         try:
             old_segments = await self.db.get_expired_segments_per_guild(self.default_retention_days)
             if not old_segments:
                 return
 
-            removed = 0
             deleted_ids = []
-
             for seg_id, file_path in old_segments:
                 try:
-                    if os.path.exists(file_path):
-                        os.remove(file_path)
-                    pcm_path = os.path.splitext(file_path)[0] + ".pcm"
-                    if os.path.exists(pcm_path):
-                        os.remove(pcm_path)
-                    removed += 1
+                    _remove_if_present(file_path)
+                    _remove_if_present(os.path.splitext(file_path)[0] + ".pcm")
                     deleted_ids.append(seg_id)
-
-                    parent = os.path.dirname(file_path)
-                    while parent and os.path.abspath(parent) != RECORDINGS_PATH:
-                        try:
-                            os.rmdir(parent)
-                            parent = os.path.dirname(parent)
-                        except OSError:
-                            break
+                    self._prune_empty_dirs(os.path.dirname(file_path))
                 except OSError as e:
                     logger.warning(f"Failed to delete {file_path}: {e}")
 
@@ -72,8 +82,6 @@ class SegmentCleanup:
                 await self.db.delete_perf_logs_by_segment_ids(deleted_ids)
                 await self.db.delete_favorites_by_segment_ids(deleted_ids)
                 await self.db.delete_segments_by_ids(deleted_ids)
-
-            if removed > 0:
-                logger.info(f"Cleanup: removed {removed} old segment files")
+                logger.info(f"Cleanup: removed {len(deleted_ids)} old segment files")
         except Exception as e:
             logger.error(f"Cleanup error: {e}", exc_info=True)

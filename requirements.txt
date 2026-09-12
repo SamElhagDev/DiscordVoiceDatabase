@@ -1,10 +1,14 @@
-aiohttp
-aiosqlite
-discord.py[voice]>=2.7.1
-discord-ext-voice-recv
-davey
-python-dotenv
-PyNaCl
-faster-whisper
-numpy
-tzdata
+# Pinned: CI reinstalls these and restarts the live bot on every push to main,
+# and utils/reconnect.py + recording/recorder.py both use discord.py internals.
+# To upgrade: bump, run pytest and scripts/verify_backoff.py, smoke-test recording.
+
+aiohttp==3.12.15
+aiosqlite==0.21.0
+discord.py[voice]==2.7.1
+discord-ext-voice-recv==0.5.2a179
+davey==0.1.5
+python-dotenv==1.1.1
+PyNaCl==1.5.0
+faster-whisper==1.2.1
+numpy==2.2.6
+tzdata==2026.2

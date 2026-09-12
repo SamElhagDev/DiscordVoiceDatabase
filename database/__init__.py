@@ -6,11 +6,21 @@ import time
 
 logger = logging.getLogger("discord_bot")
 
+# Callers index segment rows positionally (seg[4]=start_ts, seg[5]=end_ts,
+# seg[6]=file_path, seg[8]=transcript) — keep this order.
+_SEGMENT_COLUMNS = (
+    "id, guild_id, channel_id, user_id, start_ts, end_ts, file_path, file_size, transcript"
+)
+
 
 class DatabaseManager:
     def __init__(self, *, connection: aiosqlite.Connection) -> None:
         self.connection = connection
         self._lock = asyncio.Lock()
+
+    async def close(self) -> None:
+        """Close the underlying connection. Safe to call once per manager."""
+        await self.connection.close()
 
     # ── Consent / participation operations ──────────────────────────────
 
@@ -117,23 +127,17 @@ class DatabaseManager:
         """Find all segments that overlap the requested time window.
         Returns tuples: (id, guild_id, channel_id, user_id, start_ts, end_ts, file_path, file_size, transcript)
         """
-        if guild_id:
-            rows = await self.connection.execute(
-                """SELECT id, guild_id, channel_id, user_id, start_ts, end_ts, file_path, file_size, transcript
-                   FROM segments
-                   WHERE user_id=? AND guild_id=?
-                     AND start_ts <= ? AND (end_ts >= ? OR end_ts IS NULL)
-                   ORDER BY start_ts ASC""",
-                (user_id, guild_id, end_ts, start_ts),
-            )
-        else:
-            rows = await self.connection.execute(
-                """SELECT id, guild_id, channel_id, user_id, start_ts, end_ts, file_path, file_size, transcript
-                   FROM segments
-                   WHERE user_id=? AND start_ts <= ? AND (end_ts >= ? OR end_ts IS NULL)
-                   ORDER BY start_ts ASC""",
-                (user_id, end_ts, start_ts),
-            )
+        sql = (
+            f"SELECT {_SEGMENT_COLUMNS} FROM segments "
+            "WHERE user_id=? AND start_ts <= ? AND (end_ts >= ? OR end_ts IS NULL)"
+        )
+        params = [user_id, end_ts, start_ts]
+        if guild_id is not None:
+            sql += " AND guild_id=?"
+            params.append(guild_id)
+        sql += " ORDER BY start_ts ASC"
+
+        rows = await self.connection.execute(sql, params)
         async with rows as cursor:
             return await cursor.fetchall()
 
@@ -226,28 +230,19 @@ class DatabaseManager:
         """Search segments whose transcript contains the query text.
         Returns same tuple shape as get_segments_in_range.
         """
-        like_param = f"%{query}%"
-        if guild_id:
-            rows = await self.connection.execute(
-                """SELECT id, guild_id, channel_id, user_id, start_ts, end_ts, file_path, file_size, transcript
-                   FROM segments
-                   WHERE user_id=? AND guild_id=?
-                     AND start_ts <= ? AND (end_ts >= ? OR end_ts IS NULL)
-                     AND transcript IS NOT NULL AND transcript != '' AND transcript != 'Blank'
-                     AND transcript LIKE ? COLLATE NOCASE
-                   ORDER BY start_ts ASC""",
-                (user_id, guild_id, end_ts, start_ts, like_param),
-            )
-        else:
-            rows = await self.connection.execute(
-                """SELECT id, guild_id, channel_id, user_id, start_ts, end_ts, file_path, file_size, transcript
-                   FROM segments
-                   WHERE user_id=? AND start_ts <= ? AND (end_ts >= ? OR end_ts IS NULL)
-                     AND transcript IS NOT NULL AND transcript != '' AND transcript != 'Blank'
-                     AND transcript LIKE ? COLLATE NOCASE
-                   ORDER BY start_ts ASC""",
-                (user_id, end_ts, start_ts, like_param),
-            )
+        sql = (
+            f"SELECT {_SEGMENT_COLUMNS} FROM segments "
+            "WHERE user_id=? AND start_ts <= ? AND (end_ts >= ? OR end_ts IS NULL) "
+            "AND transcript IS NOT NULL AND transcript != '' AND transcript != 'Blank' "
+            "AND transcript LIKE ? COLLATE NOCASE"
+        )
+        params = [user_id, end_ts, start_ts, f"%{query}%"]
+        if guild_id is not None:
+            sql += " AND guild_id=?"
+            params.append(guild_id)
+        sql += " ORDER BY start_ts ASC"
+
+        rows = await self.connection.execute(sql, params)
         async with rows as cursor:
             return await cursor.fetchall()
 
@@ -306,8 +301,7 @@ class DatabaseManager:
         """Return a single segment row by id, or None if it no longer exists.
         Same tuple shape as get_segments_in_range."""
         rows = await self.connection.execute(
-            """SELECT id, guild_id, channel_id, user_id, start_ts, end_ts, file_path, file_size, transcript
-               FROM segments WHERE id=?""",
+            f"SELECT {_SEGMENT_COLUMNS} FROM segments WHERE id=?",
             (segment_id,),
         )
         async with rows as cursor:
@@ -319,25 +313,23 @@ class DatabaseManager:
         self, user_id: int, guild_id: int, segment_id: int,
         target_user_id: int, offset_sec: int, duration_min: int, label: str,
     ) -> bool:
-        """Save a favorite clip for a user. Returns True if newly added, False if duplicate."""
+        """Save a favorite clip. Returns True if newly added, False if duplicate.
+
+        The table's UNIQUE constraint defines what counts as the same clip.
+        """
         async with self._lock:
-            existing = await self.connection.execute(
-                """SELECT 1 FROM favorites
-                   WHERE user_id=? AND segment_id=? AND offset_sec=? AND duration_min=?""",
-                (user_id, segment_id, offset_sec, duration_min),
-            )
-            async with existing as cursor:
-                if await cursor.fetchone() is not None:
-                    return False
-            await self.connection.execute(
+            cursor = await self.connection.execute(
                 """INSERT INTO favorites
                        (user_id, guild_id, segment_id, target_user_id, offset_sec, duration_min, label, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(user_id, segment_id, offset_sec, duration_min) DO NOTHING""",
                 (user_id, guild_id, segment_id, target_user_id, offset_sec, duration_min, label, time.time()),
             )
             await self.connection.commit()
-            logger.info(f"Favorite added: user={user_id} segment={segment_id} guild={guild_id}")
-            return True
+            added = cursor.rowcount > 0
+            if added:
+                logger.info(f"Favorite added: user={user_id} segment={segment_id} guild={guild_id}")
+            return added
 
     async def get_favorites(self, user_id: int, guild_id: int) -> list:
         """Return a user's favorites in a guild, newest first.
@@ -395,19 +387,16 @@ class DatabaseManager:
 
     async def get_untranscribed_segments(self, guild_id: int = None) -> list:
         """Return all completed segments that have no transcript yet."""
-        if guild_id:
-            rows = await self.connection.execute(
-                """SELECT id, file_path FROM segments
-                   WHERE end_ts IS NOT NULL AND (transcript IS NULL OR transcript = '')
-                   AND guild_id=?
-                   ORDER BY start_ts ASC""",
-                (guild_id,),
-            )
-        else:
-            rows = await self.connection.execute(
-                """SELECT id, file_path FROM segments
-                   WHERE end_ts IS NOT NULL AND (transcript IS NULL OR transcript = '')
-                   ORDER BY start_ts ASC""",
-            )
+        sql = (
+            "SELECT id, file_path FROM segments "
+            "WHERE end_ts IS NOT NULL AND (transcript IS NULL OR transcript = '')"
+        )
+        params = []
+        if guild_id is not None:
+            sql += " AND guild_id=?"
+            params.append(guild_id)
+        sql += " ORDER BY start_ts ASC"
+
+        rows = await self.connection.execute(sql, params)
         async with rows as cursor:
             return await cursor.fetchall()
