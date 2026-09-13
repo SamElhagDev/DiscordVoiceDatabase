@@ -65,7 +65,15 @@
       "Bash(python -c \"import bot, config, cogs.voicedatabase, cogs.owner, cogs.general; print\\('ok'\\)\")",
       "Bash(git status *)",
       "Bash(python -)",
-      "Bash(awk '{print length\": \"$0}')"
+      "Bash(awk '{print length\": \"$0}')",
+      "Bash(cd \"/c/Users/Sam Elhag.EREF/source/repos/DiscordVoiceDatabase\" && wc -l recording/*.py utils/*.py tests/*.py scripts/*.py cogs/*.py database/*.py bot.py config.py && echo \"---init files---\" && cat recording/__init__.py utils/__init__.py && echo \"---gitignore---\" && cat .gitignore && echo \"---dockerignore---\" && cat .dockerignore)",
+      "Bash(python \"/c/temp/claude/C--Users-Sam-Elhag-EREF-source-repos-DiscordVoiceDatabase/c09b4877-716f-44e5-8e28-02891430ad79/scratchpad/retention_repro.py\")",
+      "Bash(cd \"/c/Users/Sam Elhag.EREF/source/repos/DiscordVoiceDatabase\" && OUT=\"/c/temp/claude/C--Users-Sam-Elhag-EREF-source-repos-DiscordVoiceDatabase/c09b4877-716f-44e5-8e28-02891430ad79/scratchpad/ctxcheck\" && echo \"=== control: config.py ===\" && printf 'FROM scratch\\\\nCOPY config.py /config.py\\\\n' | timeout 120 docker build -q -f - --output \"type=local,dest=$OUT/control\" . 2>&1 | tail -3; ls \"$OUT/control\" 2>&1; echo \"=== test: database/ ===\" && printf 'FROM scratch\\\\nCOPY database /database\\\\n' | timeout 120 docker build -q -f - --output \"type=local,dest=$OUT/db\" . 2>&1 | tail -4; ls -R \"$OUT/db\" 2>&1 | head)",
+      "Bash(python -c \"import discord.ext.voice_recv as v, os; print\\(os.path.dirname\\(v.__file__\\)\\)\")",
+      "Bash(sed -n '1,40p;95,140p' __TRACKED_VAR__/silence.py)",
+      "Bash(python -c \"import discord, os; print\\(os.path.dirname\\(discord.__file__\\)\\)\")",
+      "Bash(sed -n 525,545p __TRACKED_VAR__/ext/commands/bot.py)",
+      "Bash(python -m flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics --exclude=.git,.venv,venv,__pycache__,.vs)"
     ]
   }
 }
