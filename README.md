@@ -299,8 +299,9 @@ Merging to `main` doesn't deploy anything. The live bot runs as a Windows Schedu
 
 To cut a release:
 
-1. Open a pull request that bumps the default version in `config.py` (`os.getenv("DiscordVoiceDatabase_VERSION", "X.Y.Z")`) and adds an `## X.Y.Z` entry to `CHANGELOG.md`, then merge it.
-2. Publish a GitHub Release with a new tag `vX.Y.Z` on `main`, using the changelog entry as its notes.
+1. Open a pull request that bumps the default version in `config.py` (`os.getenv("DiscordVoiceDatabase_VERSION", "X.Y.Z")`) and adds an `## X.Y.Z` entry to `CHANGELOG.md`. CI fails if the entry is missing.
+2. Merge it. **`release-draft.yml`** drafts the `vX.Y.Z` release on the merge commit, with the changelog entry as its notes (`python scripts/release_notes.py notes` shows them).
+3. Review the draft and publish it.
 
 Publishing starts two workflows:
 
