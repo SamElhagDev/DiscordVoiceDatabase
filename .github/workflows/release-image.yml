@@ -1,0 +1,82 @@
+# Publishes the Docker image to GitHub Container Registry when a release is published, tagged with
+# the version (1.2.3 and 1.2) and `latest`. Running it by hand for an existing tag republishes that
+# tag's image without moving `latest`.
+#
+# Builds on a GitHub-hosted runner from the release tag, after checking the tag is on main, so it
+# passed the required CI checks there (including the Docker image check). Nothing here deploys.
+name: Release image
+
+on:
+  release:
+    types: [ published ]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to publish, e.g. v1.0.0
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-image
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+    - name: Resolve release tag
+      id: release
+      env:
+        TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      run: |
+        if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "Not a release tag: '$TAG'" >&2; exit 1; fi
+        echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: refs/tags/${{ steps.release.outputs.tag }}
+        fetch-depth: 0
+        persist-credentials: false
+
+    - name: Check the tag is on main
+      env:
+        TAG: ${{ steps.release.outputs.tag }}
+      run: |
+        if ! git merge-base --is-ancestor HEAD origin/main; then
+          echo "$TAG ($(git rev-parse --short HEAD)) is not on main." >&2; exit 1
+        fi
+
+    - name: Image tags and labels
+      id: meta
+      uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+      with:
+        images: ghcr.io/samelhagdev/discordvoicedatabase   # registry names must be lowercase
+        flavor: latest=false
+        tags: |
+          type=semver,pattern={{version}},value=${{ steps.release.outputs.tag }}
+          type=semver,pattern={{major}}.{{minor}},value=${{ steps.release.outputs.tag }}
+          type=raw,value=latest,enable=${{ github.event_name == 'release' }}
+
+    - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+    - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+
+    - name: Build and push
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      with:
+        context: .
+        push: true
+        tags: ${{ steps.meta.outputs.tags }}
+        labels: ${{ steps.meta.outputs.labels }}
+        cache-from: type=gha

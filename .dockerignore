@@ -1,8 +1,22 @@
+# Not needed in the image. database/ must NOT be listed here: it holds schema.sql and the
+# database package the bot imports at startup (CI's Docker image check fails without it).
 .git/
 .github/
-database/
+.claude/
+.specify/
+specs/
+tests/
+.venv/
 venv/
+**/__pycache__/
+.pytest_cache/
+.coverage
+coverage*.json
 .env*
+data/
+recordings/
+clips/
+logs/
 CODE_OF_CONDUCT.md
 CONTRIBUTING.md
 UPDATES.md

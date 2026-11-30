@@ -1,0 +1,11 @@
+[run]
+branch = True
+source = .
+omit =
+    tests/*
+    scripts/*
+    .venv/*
+    venv/*
+
+[report]
+skip_empty = True
