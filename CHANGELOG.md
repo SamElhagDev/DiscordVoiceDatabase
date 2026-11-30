@@ -30,6 +30,17 @@ now on the live bot is deployed by publishing a GitHub Release, not by every pus
 - **Operations:** per-server retention (default 7 days, purged hourly), optional role gating, talk-time
   and pipeline stats, and rotating logs.
 
+### Security
+
+- **aiohttp 3.14.4** (from 3.12.15), the HTTP library discord.py uses for Discord's API and gateway.
+  It fixes 49 of the 51 advisories Dependabot reported once alerts were turned on (13 high), among them
+  WebSocket message-size and queue-limit bypasses, an out-of-bounds read in the C response parser, and
+  unbounded memory or CPU use from crafted input.
+- **python-dotenv 1.2.2** (from 1.1.1): fixes a symlink-following file overwrite in `set_key()`. The bot
+  only calls `load_dotenv()`, so it was not exposed.
+- **PyNaCl stays at 1.5.0:** discord.py 2.7.1, the latest, requires a version below 1.6. Its one advisory
+  is in libsodium's Ed25519 point validation, which Discord voice encryption doesn't use.
+
 ### Fixed in this release
 
 - **Docker image:** `.dockerignore` excluded `database/`, so the image had no `schema.sql` or
