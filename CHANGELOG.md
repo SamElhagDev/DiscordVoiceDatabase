@@ -5,6 +5,16 @@ read for a bot: a major version removes or renames a command or option, or needs
 (settings, data, or hosting); a minor version adds something members or operators can use; and a patch
 fixes something.
 
+## 1.0.1 (2026-11-29)
+
+A release-process update. Nothing members see changes.
+
+- **Merging a release drafts it:** when a pull request that bumps the version in `config.py` merges,
+  `release-draft.yml` drafts the `vX.Y.Z` release on the merge commit, with this changelog's entry as
+  its notes. Publishing the draft still deploys it.
+- **CI checks the changelog:** pull requests fail if `CHANGELOG.md` has no entry for the version in
+  `config.py`, so a release can't merge without notes.
+
 ## 1.0.0 (2026-11-29)
 
 The first versioned release. It covers the bot as it stands today and starts versioned releases: from

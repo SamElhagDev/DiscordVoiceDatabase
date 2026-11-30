@@ -1,0 +1,56 @@
+# Drafts the GitHub Release when a release pull request merges.
+#
+# On every push to main it reads the version from config.py. If no release or tag exists for it yet,
+# it drafts `vX.Y.Z` on the pushed commit, with the CHANGELOG.md entry as its notes. Publishing the
+# draft (by hand) is what deploys it; see deploy.yml. Pushes that don't change the version find the
+# release already exists and do nothing.
+name: Release draft
+
+on:
+  push:
+    branches: [ "main" ]
+    paths: [ "config.py", "CHANGELOG.md" ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-draft
+  cancel-in-progress: false
+
+jobs:
+  draft:
+    name: Draft release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write   # create the draft release
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Read version and notes
+      id: version
+      run: |
+        version=$(python3 scripts/release_notes.py version)
+        python3 scripts/release_notes.py notes > "$RUNNER_TEMP/notes.md"
+        echo "tag=v$version" >> "$GITHUB_OUTPUT"
+
+    - name: Draft the release
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TAG: ${{ steps.version.outputs.tag }}
+      run: |
+        if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" > /dev/null 2>&1; then
+          echo "Tag $TAG already exists; nothing to draft."; exit 0
+        fi
+        # Drafts have no tag yet, so look them up by tag_name in the release list.
+        if gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name' | grep -qxF "$TAG"; then
+          echo "A release for $TAG already exists; nothing to draft."; exit 0
+        fi
+        url=$(gh api -X POST "repos/$GITHUB_REPOSITORY/releases" \
+          -f tag_name="$TAG" -f target_commitish="$GITHUB_SHA" -f name="$TAG" \
+          -F draft=true -F body=@"$RUNNER_TEMP/notes.md" --jq .html_url)
+        echo "Drafted $TAG on ${GITHUB_SHA:0:7}: $url"
+        echo "Drafted [$TAG]($url) on \`${GITHUB_SHA:0:7}\`. Publish it to deploy." >> "$GITHUB_STEP_SUMMARY"

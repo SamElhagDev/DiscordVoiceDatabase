@@ -54,6 +54,10 @@ jobs:
     - name: Verify reconnect backoff cap
       run: python scripts/verify_backoff.py
 
+    # release-draft.yml needs this entry to draft the release once the version merges.
+    - name: Check CHANGELOG has an entry for the version
+      run: python scripts/release_notes.py notes > /dev/null
+
     # Totals plus one row per file: the only data the coverage comment reads.
     - name: Coverage summary
       run: |

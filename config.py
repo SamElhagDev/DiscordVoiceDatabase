@@ -44,7 +44,7 @@ CHIME_END = os.path.join(ASSETS_PATH, "chimes", "end.wav")
 
 # ── Bot identity ────────────────────────────────────────────────────────
 TOKEN = os.getenv("DiscordVoiceDatabase_TOKEN", "").strip()
-VERSION = os.getenv("DiscordVoiceDatabase_VERSION", "1.0.0")
+VERSION = os.getenv("DiscordVoiceDatabase_VERSION", "1.0.1")
 PREFIX = os.getenv("DiscordVoiceDatabase_PREFIX", "!")
 INVITE_LINK = os.getenv("DiscordVoiceDatabase_INVITE_LINK", "")
 
