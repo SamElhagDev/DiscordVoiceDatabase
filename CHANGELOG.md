@@ -5,6 +5,18 @@ read for a bot: a major version removes or renames a command or option, or needs
 (settings, data, or hosting); a minor version adds something members or operators can use; and a patch
 fixes something.
 
+## 1.0.2 (2026-11-29)
+
+A test-only update. Nothing members see changes.
+
+- **Test coverage from 20% to 99%:** new tests cover the voice cog's commands, menus, modals,
+  playback, auto-join, and voice-health reconnects; the recorder's packet-loss recovery, DAVE
+  handling, segment rotation, and remux; clip retrieval; cleanup; transcription; the database;
+  the owner and help cogs; and `bot.py` startup and error replies.
+- **No ffmpeg, Opus, Whisper, or Discord needed:** those are replaced with fakes, so the suite runs
+  in about 10 seconds on a plain CI runner. Importing `bot.py` in tests creates no directories and
+  writes nothing to `logs/`.
+
 ## 1.0.1 (2026-11-29)
 
 A release-process update. Nothing members see changes.
