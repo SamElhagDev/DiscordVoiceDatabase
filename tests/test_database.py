@@ -235,3 +235,147 @@ class TestRetention:
         default_expired, after_override = run(_check())
         assert len(default_expired) == 1
         assert after_override == []
+
+
+class TestConsent:
+    def test_opt_in_opt_out_and_back_in(self, db):
+        async def _check():
+            steps = [
+                await db.register_user(GUILD, USER, "alice"),
+                await db.register_user(GUILD, USER, "alice"),
+                await db.is_user_registered(GUILD, USER),
+                await db.unregister_user(GUILD, USER),
+                await db.unregister_user(GUILD, USER),
+                await db.is_user_registered(GUILD, USER),
+                await db.register_user(GUILD, USER, "alice2"),
+            ]
+            return steps, await db.get_participants(GUILD)
+
+        steps, participants = run(_check())
+        assert steps == [True, False, True, True, False, False, True]
+        assert [(p[0], p[1]) for p in participants] == [(USER, "alice2")]
+
+    def test_never_registered_user_cannot_opt_out(self, db):
+        assert run(db.unregister_user(GUILD, USER)) is False
+
+    def test_consented_ids_are_per_guild_and_exclude_opt_outs(self, db):
+        async def _check():
+            await db.register_user(GUILD, USER, "a")
+            await db.register_user(GUILD, OTHER_USER, "b")
+            await db.register_user(OTHER_GUILD, 444, "c")
+            await db.unregister_user(GUILD, OTHER_USER)
+            return await db.get_consented_user_ids(GUILD)
+
+        assert run(_check()) == {USER}
+
+
+class TestSettings:
+    def test_defaults_for_an_unconfigured_guild(self, db):
+        assert run(db.get_settings(GUILD)) == {
+            "primary_channel_id": None,
+            "segment_duration_sec": 60,
+            "retention_days": 7,
+            "enabled": True,
+        }
+
+    def test_channel_and_retention_are_upserted_independently(self, db):
+        async def _check():
+            await db.set_primary_channel(GUILD, 55)
+            await db.set_retention_days(GUILD, 30)
+            await db.set_primary_channel(GUILD, 66)
+            return await db.get_settings(GUILD)
+
+        settings = run(_check())
+        assert settings["primary_channel_id"] == 66
+        assert settings["retention_days"] == 30
+
+    def test_retention_first_then_channel(self, db):
+        async def _check():
+            await db.set_retention_days(GUILD, 3)
+            await db.set_primary_channel(GUILD, 1)
+            return await db.get_settings(GUILD)
+
+        assert run(_check())["retention_days"] == 3
+
+
+class TestSegmentMaintenance:
+    def test_file_size_update_and_lookup_by_id(self, db):
+        async def _check():
+            seg_id = await _add_segment(db)
+            await db.update_segment_file_size(seg_id, 999)
+            return await db.get_segment_by_id(seg_id), await db.get_segment_by_id(seg_id + 100)
+
+        row, missing = run(_check())
+        assert row[7] == 999
+        assert missing is None
+
+    def test_delete_by_ids(self, db):
+        async def _check():
+            keep = await _add_segment(db, start=1.0)
+            drop = await _add_segment(db, start=2.0)
+            await db.delete_segments_by_ids([drop])
+            await db.delete_segments_by_ids([])
+            return keep, await db.get_segments_in_range(USER, 0, 10_000)
+
+        keep, rows = run(_check())
+        assert [r[0] for r in rows] == [keep]
+
+    def test_search_without_guild_filter_spans_guilds(self, db):
+        async def _check():
+            await _add_segment(db, guild_id=GUILD, transcript="hello there")
+            await _add_segment(db, guild_id=OTHER_GUILD, start=2000.0, end=2060.0, transcript="HELLO again")
+            return await db.search_segments_by_transcript(USER, 0, 10_000, "hello")
+
+        assert len(run(_check())) == 2
+
+
+class TestTalkTime:
+    def test_totals_per_user_since_a_timestamp(self, db):
+        async def _check():
+            await _add_segment(db, user_id=USER, start=1000.0, end=1060.0)
+            await _add_segment(db, user_id=USER, start=2000.0, end=2030.0)
+            await _add_segment(db, user_id=OTHER_USER, start=3000.0, end=3010.0)
+            await _add_segment(db, user_id=OTHER_USER, guild_id=OTHER_GUILD, start=3000.0, end=3500.0)
+            return (
+                await db.get_talk_time_by_user(GUILD),
+                await db.get_talk_time_by_user(GUILD, since_ts=1500.0),
+            )
+
+        all_time, recent = run(_check())
+        assert all_time == [(USER, 90.0), (OTHER_USER, 10.0)]
+        assert recent == [(USER, 30.0), (OTHER_USER, 10.0)]
+
+
+class TestPerfLogs:
+    def test_stats_normalise_to_a_60s_segment_and_split_out_24h(self, db, monkeypatch):
+        import database as database_mod
+
+        async def _check():
+            monkeypatch.setattr(database_mod.time, "time", lambda: 1000.0)
+            await db.log_perf(1, "remux", 1.0, 60.0)   # old: 1.0s per 60s
+            monkeypatch.setattr(database_mod.time, "time", lambda: 5000.0)
+            await db.log_perf(2, "remux", 1.5, 30.0)   # recent: 3.0s per 60s
+            await db.log_perf(3, "rotate", 0.1, 0.0)   # no audio — excluded
+            return await db.get_perf_stats(since_ts=0.0, since_24h_ts=4000.0)
+
+        rows = run(_check())
+        assert len(rows) == 1
+        method, count, avg_60s, avg_24h = rows[0]
+        assert (method, count) == ("remux", 2)
+        assert avg_60s == pytest.approx(2.0)
+        assert avg_24h == pytest.approx(3.0)
+
+    def test_delete_by_segment_ids(self, db):
+        async def _check():
+            await db.log_perf(1, "remux", 1.0, 60.0)
+            await db.log_perf(2, "remux", 1.0, 60.0)
+            await db.delete_perf_logs_by_segment_ids([1])
+            await db.delete_perf_logs_by_segment_ids([])
+            return await db.get_perf_stats(0.0, 0.0)
+
+        assert run(_check())[0][1] == 1
+
+
+def test_purging_segments_without_favorites_is_quiet(db, caplog):
+    run(db.delete_favorites_by_segment_ids([12345]))
+    assert "favorite(s) for purged segments" not in caplog.text

@@ -90,3 +90,22 @@ class TestDefaultDuration:
     def test_zero_length_segment_does_not_produce_zero(self):
         # "0" would be rejected by the modal's own 1..60 validation.
         assert default_duration(_seg(1000.0, 1000.0)) == "1"
+
+
+def test_ensure_directories_creates_every_writable_dir(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "DB_PATH", str(tmp_path / "data" / "db.sqlite"))
+    monkeypatch.setattr(config, "RECORDINGS_PATH", str(tmp_path / "rec"))
+    monkeypatch.setattr(config, "CLIPS_PATH", str(tmp_path / "clips"))
+    monkeypatch.setattr(config, "LOGS_PATH", str(tmp_path / "logs"))
+
+    config.ensure_directories()
+    config.ensure_directories()  # idempotent
+
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["clips", "data", "logs", "rec"]
+
+
+def test_int_setting_falls_back_on_a_typo(monkeypatch):
+    monkeypatch.setenv("DVD_TEST_INT", "seven")
+    assert config._int("DVD_TEST_INT", 7) == 7
+    monkeypatch.setenv("DVD_TEST_INT", "12")
+    assert config._int("DVD_TEST_INT", 7) == 12

@@ -77,3 +77,15 @@ class TestParseSearchDateRange:
     def test_empty_query_stays_empty_so_the_command_can_reject_it(self):
         _, _, _, query = parse_search("2026-05-05", None, "")
         assert query == ""
+
+
+class TestSearchDateRangeEdges:
+    def test_missing_date_defaults_to_today(self):
+        start, end, label, query = VoiceDatabase._parse_search_date_range(None, None, "hi")
+        assert end - start in (23 * 3600, 24 * 3600, 25 * 3600)
+        assert query == "hi"
+
+    def test_valid_range_spans_both_days(self):
+        start, end, label, query = VoiceDatabase._parse_search_date_range("2026-05-05", "2026-05-06", "hi")
+        assert label == "2026-05-05 to 2026-05-06"
+        assert end - start == 2 * 86400
