@@ -29,10 +29,11 @@ jobs:
       with:
         persist-credentials: false
 
-    # The live bot runs on Python 3.10; test on the same version.
+    # The live bot runs on the version in .python-version (3.10); test on the same one.
+    # Dependabot reads that file too, so it won't propose packages that need a newer Python.
     - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
-        python-version: "3.10"
+        python-version-file: .python-version
         cache: pip
         cache-dependency-path: |
           requirements.txt
