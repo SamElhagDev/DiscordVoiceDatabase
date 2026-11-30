@@ -1,4 +1,4 @@
-FROM python:3.12.9-slim-bookworm
+FROM python:3.12.16-slim-bookworm
 
 # Install ffmpeg + opus (required for voice recording)
 RUN apt-get update && \
