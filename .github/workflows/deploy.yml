@@ -1,0 +1,374 @@
+# Packages a release and deploys it to the Windows host as the DiscordVoiceDatabase Scheduled Task.
+#
+# Only two things start it: publishing a GitHub Release, or someone with write access running it by
+# hand for an existing tag (to redeploy or roll back). Pull requests never run here.
+#
+#   package  GitHub-hosted, read-only. Checks that the tag is on main (so it passed the required CI
+#            checks) and that config.py carries the same version, then zips the tag's source and keeps
+#            it as a workflow artifact of this run. Nothing is attached to the release, which keeps
+#            only GitHub's source archives. A redeploy packages the tag again.
+#   deploy   Self-hosted, `production` environment. Downloads that artifact, checks it against the hash
+#            the package job computed, backs up the running copy, installs the new one, and waits for
+#            the bot to log in to Discord. If anything fails, it restores the backup and restarts it.
+#            It checks out no code and gets no repository token.
+name: Deploy
+
+on:
+  release:
+    types: [ published ]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to deploy, e.g. v1.0.0
+        required: true
+
+permissions:
+  contents: read
+
+# One deploy at a time; a second waits rather than interrupting the first.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  package:
+    name: Package release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      zip: ${{ steps.release.outputs.zip }}
+      version: ${{ steps.release.outputs.version }}
+      sha256: ${{ steps.package.outputs.sha256 }}
+    steps:
+    - name: Resolve release tag
+      id: release
+      env:
+        TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      run: |
+        if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "Not a release tag: '$TAG'" >&2; exit 1; fi
+        echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+        echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+        echo "zip=DiscordVoiceDatabase-${TAG#v}.zip" >> "$GITHUB_OUTPUT"
+
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: refs/tags/${{ steps.release.outputs.tag }}
+        fetch-depth: 0
+        persist-credentials: false
+
+    # A tag can point anywhere; only commits on main have passed the required checks.
+    - name: Check the tag is on main
+      env:
+        TAG: ${{ steps.release.outputs.tag }}
+      run: |
+        if ! git merge-base --is-ancestor HEAD origin/main; then
+          echo "$TAG ($(git rev-parse --short HEAD)) is not on main." >&2; exit 1
+        fi
+
+    - name: Check the version in config.py
+      env:
+        VERSION: ${{ steps.release.outputs.version }}
+      run: |
+        if ! grep -qF "os.getenv(\"DiscordVoiceDatabase_VERSION\", \"$VERSION\")" config.py; then
+          echo "config.py's default version is not $VERSION; bump it in the release PR." >&2; exit 1
+        fi
+
+    # The file name is in ASSET, not ZIP: Info-ZIP reads a ZIP environment variable as extra options.
+    - name: Zip and hash the source
+      id: package
+      env:
+        ASSET: ${{ steps.release.outputs.zip }}
+      run: |
+        mkdir dist
+        git archive --format=zip --output="dist/$ASSET" HEAD
+        echo "sha256=$(sha256sum "dist/$ASSET" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: bot
+        path: dist/${{ steps.release.outputs.zip }}
+        retention-days: 7
+        if-no-files-found: error
+
+  deploy:
+    name: Deploy to Windows host
+    needs: package
+    runs-on: [ self-hosted, windows, x64 ]
+    timeout-minutes: 30
+    permissions: {}   # the artifact comes from this run; no repository access needed
+    environment:
+      name: production
+    defaults:
+      run:
+        shell: powershell
+    env:
+      APP_ROOT: C:\apps\DiscordVoiceDatabase
+      APP_SRC: C:\apps\DiscordVoiceDatabase\src
+      BACKUP_SRC: C:\apps\DiscordVoiceDatabase\src.previous
+      APP_TASK: DiscordVoiceDatabase
+      APP_PORT: "8080"
+      BOT_VERSION: ${{ needs.package.outputs.version }}
+      DiscordVoiceDatabase_DB_PATH: C:\apps\DiscordVoiceDatabase\data\database.db
+      DiscordVoiceDatabase_RECORDINGS_PATH: C:\apps\DiscordVoiceDatabase\recordings
+      DiscordVoiceDatabase_CLIPS_PATH: C:\apps\DiscordVoiceDatabase\clips
+      DiscordVoiceDatabase_RETENTION_DAYS: "365"
+    steps:
+    # RUNNER_TEMP is emptied at the start of every job, so nothing from an earlier run is left here.
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: bot
+        path: ${{ runner.temp }}/release
+
+    # The hash comes from the package job's outputs, so a build changed between the jobs fails here.
+    - name: Verify and unpack the release
+      env:
+        ASSET: ${{ needs.package.outputs.zip }}
+        SHA256: ${{ needs.package.outputs.sha256 }}
+      run: |
+        $dir = Join-Path $env:RUNNER_TEMP 'release'
+        $zip = Join-Path $dir $env:ASSET
+        $actual = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actual -ne $env:SHA256) { throw "Checksum mismatch for $($env:ASSET): expected $env:SHA256, got $actual" }
+        Expand-Archive $zip -DestinationPath (Join-Path $dir 'src')
+        "RELEASE_SRC=$(Join-Path $dir 'src')" >> $env:GITHUB_ENV
+        Write-Host "Verified $env:ASSET ($actual)"
+
+    - name: Ensure ffmpeg is available
+      run: |
+        if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+          Write-Host "Installing ffmpeg via winget..."
+          # Locate winget - it may not be in PATH for service/SYSTEM accounts
+          $wingetExe = Get-Command winget -ErrorAction SilentlyContinue |
+                       Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue
+          if (-not $wingetExe) {
+            $wingetExe = Resolve-Path "$env:LOCALAPPDATA\Microsoft\WindowsApps\winget.exe" `
+                           -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Path
+          }
+          if (-not $wingetExe) {
+            $wingetExe = Get-ChildItem "C:\Program Files\WindowsApps" -Recurse -Filter winget.exe `
+                           -ErrorAction SilentlyContinue | Select-Object -Last 1 -ExpandProperty FullName
+          }
+          if (-not $wingetExe) { throw "winget.exe not found on this runner. Install App Installer from the Microsoft Store." }
+
+          # winget's archive extractor (0x8A150004) requires an interactive shell session it never has
+          # as SYSTEM. Redirect TEMP so the zip lands in a known location, let winget download and
+          # verify the hash, then extract the zip ourselves when winget fails at that step.
+          $wtTemp = 'C:\winget-temp'
+          New-Item -ItemType Directory -Path $wtTemp -Force | Out-Null
+          $env:TEMP = $wtTemp
+          $env:TMP  = $wtTemp
+
+          & $wingetExe install --id Gyan.FFmpeg -e --scope machine `
+            --accept-package-agreements --accept-source-agreements --silent
+          $wingetExit = $LASTEXITCODE
+
+          if ($wingetExit -eq -1978335140) {
+            Write-Host "winget extraction failed (SYSTEM shell limitation); extracting zip manually..."
+            $zip = Get-ChildItem $wtTemp -Recurse -Filter '*.zip' -ErrorAction SilentlyContinue |
+                   Sort-Object LastWriteTime | Select-Object -Last 1
+            if (-not $zip) { throw "Could not find downloaded ffmpeg zip under $wtTemp" }
+
+            $dest = 'C:\ffmpeg'
+            Write-Host "Extracting $($zip.FullName) -> $dest ..."
+            Expand-Archive -Path $zip.FullName -DestinationPath $dest -Force
+
+            # The zip contains a versioned subfolder; find ffmpeg.exe and use its parent
+            $ffmpegExe = Get-ChildItem $dest -Recurse -Filter 'ffmpeg.exe' | Select-Object -First 1
+            if (-not $ffmpegExe) { throw "ffmpeg.exe not found after extraction" }
+            $binDir = $ffmpegExe.DirectoryName
+
+            $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+            if ($machinePath -notlike "*$binDir*") {
+              [Environment]::SetEnvironmentVariable('Path', "$machinePath;$binDir", 'Machine')
+            }
+          } elseif ($wingetExit -ne 0) {
+            throw "winget install failed with exit code $wingetExit"
+          }
+
+          $env:PATH = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' +
+                      [Environment]::GetEnvironmentVariable('Path','User')
+        }
+        Write-Host ((ffmpeg -version 2>&1)[0])
+
+    - name: Create data directories
+      run: |
+        New-Item -ItemType Directory -Path (Split-Path $env:DiscordVoiceDatabase_DB_PATH) -Force | Out-Null
+        New-Item -ItemType Directory -Path $env:DiscordVoiceDatabase_RECORDINGS_PATH -Force | Out-Null
+        New-Item -ItemType Directory -Path $env:DiscordVoiceDatabase_CLIPS_PATH -Force | Out-Null
+
+    # The rollback step restores this copy and the version it ran as.
+    - name: Back up current deployment
+      id: backup
+      run: |
+        $previous = [Environment]::GetEnvironmentVariable('DiscordVoiceDatabase_VERSION', 'Machine')
+        "previous_version=$previous" >> $env:GITHUB_OUTPUT
+        if (Test-Path $env:APP_SRC) {
+          robocopy "$env:APP_SRC" "$env:BACKUP_SRC" /MIR /NFL /NDL /NP /NJH /NJS /XD "logs" "__pycache__"
+          if ($LASTEXITCODE -ge 8) { throw "robocopy backup failed with exit code $LASTEXITCODE" }
+          Write-Host "Backed up version '$previous' to $env:BACKUP_SRC"
+        } else {
+          Write-Host "Nothing deployed yet; no backup."
+        }
+        exit 0
+
+    - name: Stop existing bot
+      run: |
+        $name = $env:APP_TASK
+        try { Get-ScheduledTask -TaskName $name -ErrorAction Stop | Stop-ScheduledTask -ErrorAction SilentlyContinue } catch {}
+        # Kill stray python from our app dir just in case
+        Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
+          Where-Object { $_.CommandLine -match 'bot\.py' -and $_.CommandLine -match [regex]::Escape($env:APP_ROOT) } |
+          ForEach-Object { try { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } catch {} }
+
+    # logs\ and .env are excluded so /MIR keeps them on the server.
+    - name: Install the release
+      run: |
+        New-Item -ItemType Directory -Path $env:APP_SRC -Force | Out-Null
+        robocopy "$env:RELEASE_SRC" "$env:APP_SRC" /MIR /NFL /NDL /NP /NJH /NJS `
+          /XD ".git" ".github" ".venv" "__pycache__" ".pytest_cache" ".specify" ".claude" "specs" "tests" "logs" `
+          /XF "Dockerfile" "docker-compose.yml" ".dockerignore" ".env"
+        $code = $LASTEXITCODE
+        if ($code -ge 8) { throw "robocopy failed with exit code $code" }
+        Write-Host "robocopy exit code $code (OK)"
+        exit 0
+
+    - name: Create/update venv and install requirements
+      run: |
+        $venv = Join-Path $env:APP_ROOT '.venv'
+        $venvPy = "$venv\Scripts\python.exe"
+
+        # A stale venv (e.g. created by a since-removed tool-cache Python) has a broken base-python
+        # path baked into pyvenv.cfg and throws "No Python at ..." on every call.
+        if (Test-Path $venv) {
+          $healthy = $false
+          try { $healthy = (& $venvPy --version 2>&1) -match 'Python 3' } catch {}
+          if (-not $healthy) {
+            Write-Host "Venv Python is stale or broken - recreating..."
+            Remove-Item -Recurse -Force $venv
+          }
+        }
+
+        if (-not (Test-Path $venv)) { py -3.10 -m venv $venv }
+        & $venvPy -m pip install --upgrade pip wheel
+        & $venvPy -m pip install -r "$env:APP_SRC\requirements.txt"
+        if ($LASTEXITCODE -ne 0) { throw "pip install failed with exit code $LASTEXITCODE" }
+
+    - name: Create run-bot.ps1
+      run: |
+        $venvPy = "$env:APP_ROOT\.venv\Scripts\python.exe"
+        $lines = @()
+        $lines += "`$ErrorActionPreference = 'Continue'"
+        $lines += "Set-Location '$env:APP_SRC'"
+        $lines += "if (-not `$env:PORT) { `$env:PORT = '$env:APP_PORT' }"
+        # Fallback: only load .env if DiscordVoiceDatabase_TOKEN is not already present
+        $lines += 'if (-not $env:DiscordVoiceDatabase_TOKEN -and (Test-Path ".env")) {'
+        $lines += '  Get-Content ".env" | ForEach-Object {'
+        $lines += "    if (`$_ -match '^\s*#') { return }"
+        $lines += "    if (`$_ -match '^\s*$') { return }"
+        $lines += "    `$k,`$v = `$_ -split '=', 2"
+        $lines += '    [Environment]::SetEnvironmentVariable($k.Trim(), $v.Trim())'
+        $lines += '  }'
+        $lines += '}'
+        # Python inherits the shell's priority class; AboveNormal keeps Windows from throttling the bot.
+        $lines += "try { [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'AboveNormal' } catch {}"
+        $lines += "$venvPy -u bot.py"
+        Set-Content -Path "$env:APP_ROOT\run-bot.ps1" -Value ($lines -join "`r`n") -Encoding UTF8
+
+    # Machine-wide, so the Scheduled Task (running as SYSTEM) reads them.
+    - name: Save bot settings as machine environment variables
+      env:
+        DiscordVoiceDatabase_TOKEN: ${{ secrets.DiscordVoiceDatabase_TOKEN }}
+        DiscordVoiceDatabase_PREFIX: ${{ secrets.DiscordVoiceDatabase_PREFIX }}
+        DiscordVoiceDatabase_INVITE_LINK: ${{ secrets.DiscordVoiceDatabase_INVITE_LINK }}
+        DiscordVoiceDatabase_ROLE_ID: ${{ secrets.DiscordVoiceDatabase_ROLE_ID }}
+      run: |
+        foreach ($name in 'DiscordVoiceDatabase_TOKEN', 'DiscordVoiceDatabase_PREFIX', 'DiscordVoiceDatabase_INVITE_LINK') {
+          $value = [Environment]::GetEnvironmentVariable($name)
+          if (-not $value) { throw "Secret $name is missing. Add it in Settings > Secrets and variables > Actions." }
+          [Environment]::SetEnvironmentVariable($name, $value, 'Machine')
+        }
+        if ($env:DiscordVoiceDatabase_ROLE_ID) {
+          [Environment]::SetEnvironmentVariable('DiscordVoiceDatabase_ROLE_ID', $env:DiscordVoiceDatabase_ROLE_ID, 'Machine')
+          Write-Host "DiscordVoiceDatabase_ROLE_ID set."
+        } else {
+          Write-Host "DiscordVoiceDatabase_ROLE_ID not configured - all members can use bot commands."
+        }
+        foreach ($name in 'DiscordVoiceDatabase_DB_PATH', 'DiscordVoiceDatabase_RECORDINGS_PATH',
+                          'DiscordVoiceDatabase_CLIPS_PATH', 'DiscordVoiceDatabase_RETENTION_DAYS') {
+          [Environment]::SetEnvironmentVariable($name, [Environment]::GetEnvironmentVariable($name), 'Machine')
+        }
+        [Environment]::SetEnvironmentVariable('DiscordVoiceDatabase_VERSION', $env:BOT_VERSION, 'Machine')
+        Write-Host "Version $env:BOT_VERSION"
+
+    # Runs at startup, survives the job ending, and restarts on failure.
+    - name: Register and start Scheduled Task
+      run: |
+        # Where the smoke test starts reading: only log lines written after this start count.
+        $log = Join-Path $env:APP_SRC 'logs\DiscordVoiceDatabase.log'
+        $lines = if (Test-Path $log) { @(Get-Content $log).Count } else { 0 }
+        "LOG_START_LINE=$lines" >> $env:GITHUB_ENV
+
+        $exe  = "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe"
+        $taskArgs = "-NoProfile -ExecutionPolicy Bypass -File `"$env:APP_ROOT\run-bot.ps1`""
+        $action    = New-ScheduledTaskAction -Execute $exe -Argument $taskArgs -WorkingDirectory $env:APP_ROOT
+        $trigger   = New-ScheduledTaskTrigger -AtStartup
+        $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+        $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+                                                  -Priority 4 `
+                                                  -RestartCount 5 -RestartInterval (New-TimeSpan -Minutes 1) `
+                                                  -ExecutionTimeLimit ([TimeSpan]::Zero)
+        if (Get-ScheduledTask -TaskName $env:APP_TASK -ErrorAction SilentlyContinue) {
+          schtasks /end /tn $env:APP_TASK 2>$null | Out-Null
+          Unregister-ScheduledTask -TaskName $env:APP_TASK -Confirm:$false
+        }
+        Register-ScheduledTask -TaskName $env:APP_TASK -Action $action -Trigger $trigger -Principal $principal -Settings $settings | Out-Null
+        schtasks /run /tn $env:APP_TASK | Out-Null
+
+    # Fails the run (and triggers the rollback below) unless the new version logs in to Discord
+    # and is still running a minute later.
+    - name: Smoke test
+      run: |
+        $log = Join-Path $env:APP_SRC 'logs\DiscordVoiceDatabase.log'
+        $start = [int]$env:LOG_START_LINE
+        $deadline = (Get-Date).AddMinutes(4)
+        $loggedIn = $false
+        while (-not $loggedIn -and (Get-Date) -lt $deadline) {
+          Start-Sleep -Seconds 5
+          if (-not (Test-Path $log)) { continue }
+          $all = @(Get-Content $log)
+          if ($all.Count -lt $start) { $start = 0 }   # the log rotated
+          $loggedIn = [bool]($all | Select-Object -Skip $start | Select-String -SimpleMatch 'Logged in as')
+        }
+        if (-not $loggedIn) {
+          if (Test-Path $log) { Get-Content $log -Tail 40 }
+          throw "The bot did not log in to Discord within 4 minutes."
+        }
+        Write-Host "Logged in. Checking it stays up..."
+        Start-Sleep -Seconds 60
+        $running = Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
+          Where-Object { $_.CommandLine -match 'bot\.py' -and $_.CommandLine -match [regex]::Escape($env:APP_ROOT) }
+        if (-not $running) {
+          Get-Content $log -Tail 40
+          throw "The bot exited after logging in."
+        }
+        Write-Host "Version $env:BOT_VERSION is running."
+
+    - name: Roll back to previous deployment
+      if: failure() && steps.backup.outcome == 'success'
+      env:
+        PREVIOUS_VERSION: ${{ steps.backup.outputs.previous_version }}
+      run: |
+        if (-not (Test-Path $env:BACKUP_SRC)) { throw "No backup to restore" }
+        try { Get-ScheduledTask -TaskName $env:APP_TASK -ErrorAction Stop | Stop-ScheduledTask -ErrorAction SilentlyContinue } catch {}
+        Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
+          Where-Object { $_.CommandLine -match 'bot\.py' -and $_.CommandLine -match [regex]::Escape($env:APP_ROOT) } |
+          ForEach-Object { try { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } catch {} }
+
+        robocopy "$env:BACKUP_SRC" "$env:APP_SRC" /MIR /NFL /NDL /NP /NJH /NJS /XD "logs" /XF ".env"
+        if ($LASTEXITCODE -ge 8) { throw "robocopy restore failed with exit code $LASTEXITCODE" }
+        & "$env:APP_ROOT\.venv\Scripts\python.exe" -m pip install -r "$env:APP_SRC\requirements.txt"
+        if ($env:PREVIOUS_VERSION) {
+          [Environment]::SetEnvironmentVariable('DiscordVoiceDatabase_VERSION', $env:PREVIOUS_VERSION, 'Machine')
+        }
+        schtasks /run /tn $env:APP_TASK | Out-Null
+        Write-Host "Restored the previous deployment (version '$env:PREVIOUS_VERSION')"

@@ -156,3 +156,7 @@ discord.log
 recordings/
 clips/
 data/
+# Coverage and runtime logs
+.coverage
+coverage*.json
+logs/

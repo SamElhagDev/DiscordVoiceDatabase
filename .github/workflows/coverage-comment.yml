@@ -1,0 +1,159 @@
+# Posts coverage on pull requests after CI finishes, in two cases:
+#
+#   While a PR is open   CI on the PR's head commit. The "Coverage" comment is created, then updated in
+#                        place on every push, with the change against the latest coverage of main.
+#   After it merges      CI on the commit that landed on main. A "Coverage after merge" comment is added
+#                        to the merged PR, compared with main before the merge. This works for every merge
+#                        style: the PR's merge_commit_sha is the merge commit, the squashed commit, or the
+#                        last rebased commit, and that is the commit the push to main runs CI on.
+#
+# CI runs pull request code with a read-only token, so it can't comment itself; this workflow runs from
+# main with permission to comment, and never checks out or runs pull request code. The artifacts it
+# downloads are treated as untrusted data: the PR number is checked against the run's commit, and the
+# comment is built here from the numbers in coverage-summary.json, not copied from the artifact.
+# Like every workflow_run workflow, GitHub always uses the copy of this file on main.
+name: Coverage comment
+
+on:
+  workflow_run:
+    workflows: [ "CI" ]
+    types: [ completed ]
+
+permissions:
+  actions: read
+  pull-requests: write
+
+jobs:
+  comment:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      (github.event.workflow_run.event == 'pull_request' ||
+       (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: ${{ github.event.workflow_run.event == 'pull_request' && 'pr-coverage' || 'main-coverage' }}
+        path: current
+        run-id: ${{ github.event.workflow_run.id }}
+        github-token: ${{ github.token }}
+
+    # Which PR to comment on, and which earlier CI run on main to compare with.
+    - name: Find the pull request and baseline
+      id: target
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      with:
+        script: |
+          const fs = require('fs');
+          const run = context.payload.workflow_run;
+          let pr;
+
+          if (run.event === 'pull_request') {
+            const number = Number(fs.readFileSync('current/pr-number', 'utf8').trim());
+            if (!Number.isInteger(number) || number <= 0) throw new Error('The artifact has no valid PR number.');
+            ({ data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: number }));
+            if (pr.head.sha !== run.head_sha) {
+              core.notice(`PR #${number} is not at ${run.head_sha}; not commenting.`);
+              return;
+            }
+          } else {
+            const { data: prs } = await github.rest.repos.listPullRequestsAssociatedWithCommit({ ...context.repo, commit_sha: run.head_sha });
+            pr = prs.find(p => p.merged_at && p.merge_commit_sha === run.head_sha);
+            if (!pr) {
+              core.notice(`No merged pull request has ${run.head_sha} as its merge commit; not commenting.`);
+              return;
+            }
+          }
+
+          // The newest successful CI run on main, before this one, that still has its coverage artifact.
+          const { data: runs } = await github.rest.actions.listWorkflowRuns({
+            ...context.repo, workflow_id: run.workflow_id, branch: 'main', event: 'push', status: 'success', per_page: 20,
+          });
+          let baseline = '';
+          for (const r of runs.workflow_runs) {
+            if (r.id === run.id || new Date(r.created_at) >= new Date(run.created_at)) continue;
+            const { data: a } = await github.rest.actions.listWorkflowRunArtifacts({ ...context.repo, run_id: r.id, name: 'main-coverage' });
+            if (a.artifacts.some(x => !x.expired)) { baseline = String(r.id); break; }
+          }
+
+          core.setOutput('pr', String(pr.number));
+          core.setOutput('baseline', baseline);
+
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      if: steps.target.outputs.baseline != ''
+      with:
+        name: main-coverage
+        path: baseline
+        run-id: ${{ steps.target.outputs.baseline }}
+        github-token: ${{ github.token }}
+
+    - name: Post the comment
+      if: steps.target.outputs.pr != ''
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      env:
+        PR_NUMBER: ${{ steps.target.outputs.pr }}
+      with:
+        script: |
+          const fs = require('fs');
+          const run = context.payload.workflow_run;
+          const merged = run.event === 'push';
+          const prNumber = Number(process.env.PR_NUMBER);
+          const marker = merged ? '<!-- coverage-comment:merged -->' : '<!-- coverage-comment -->';
+
+          const read = path => (fs.existsSync(path) ? JSON.parse(fs.readFileSync(path, 'utf8')) : null);
+          const report = read('current/coverage-summary.json');
+          if (!report) throw new Error('The artifact has no coverage-summary.json.');
+          const base = read('baseline/coverage-summary.json')?.totals;
+
+          const int = v => (Number.isInteger(v) && v >= 0 ? v : 0);
+          const ratio = (covered, total) => (int(total) > 0 ? (100 * int(covered)) / int(total) : null);
+          const pct = v => (v === null ? 'n/a' : `${v.toFixed(1)}%`);
+          const label = s => String(s ?? '').replace(/[^A-Za-z0-9_./-]/g, '').slice(0, 100);
+          const delta = (now, then) => {
+            if (now === null || then === null) return '';
+            const d = Math.round((now - then) * 10) / 10;
+            return d === 0 ? '±0.0' : d > 0 ? `+${d.toFixed(1)}` : `−${Math.abs(d).toFixed(1)}`;
+          };
+
+          const t = report.totals ?? {};
+          const lines = ratio(t.covered_lines, t.num_statements);
+          const branches = ratio(t.covered_branches, t.num_branches);
+          const files = (Array.isArray(report.files) ? report.files : [])
+            .filter(f => int(f.num_statements) > 0)
+            .map(f => ({ ...f, pct: ratio(f.covered_lines, f.num_statements) }))
+            .sort((a, b) => a.pct - b.pct)
+            .slice(0, 15);
+
+          const against = merged ? 'main before merge' : 'main';
+          const header = base ? `| | Covered | | vs ${against} |` : '| | Covered | |';
+          const rule = base ? '|---|---|---|---|' : '|---|---|---|';
+          const row = (name, covered, total, now, then) =>
+            `| ${name} | ${int(covered)} of ${int(total)} | **${pct(now)}** |` + (base ? ` ${delta(now, then)} |` : '');
+          const commit = run.head_sha.slice(0, 7);
+
+          const body = [
+            marker,
+            merged ? '### Coverage after merge' : '### Coverage',
+            '',
+            header,
+            rule,
+            row('Lines', t.covered_lines, t.num_statements, lines, base ? ratio(base.covered_lines, base.num_statements) : null),
+            row('Branches', t.covered_branches, t.num_branches, branches, base ? ratio(base.covered_branches, base.num_branches) : null),
+            '',
+            '<details><summary>Least-covered files</summary>',
+            '',
+            '| File | Lines | Line coverage |',
+            '|---|---|---|',
+            ...files.map(f => `| \`${label(f.name)}\` | ${int(f.covered_lines)} of ${int(f.num_statements)} | ${pct(f.pct)} |`),
+            '',
+            '</details>',
+            '',
+            (merged ? `For ${commit} on main.` : `For ${commit}.`) + ` Full report in the [CI run summary](${run.html_url}).`
+              + (base ? '' : ' No earlier coverage of main to compare with.'),
+          ].join('\n');
+
+          const comments = await github.paginate(github.rest.issues.listComments, { ...context.repo, issue_number: prNumber });
+          const mine = comments.find(c => c.user?.login === 'github-actions[bot]' && c.body?.startsWith(marker + '\n'));
+          if (mine) await github.rest.issues.updateComment({ ...context.repo, comment_id: mine.id, body });
+          else await github.rest.issues.createComment({ ...context.repo, issue_number: prNumber, body });

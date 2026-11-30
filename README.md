@@ -22,7 +22,7 @@ A Discord bot that records voice channels on a per-user, opt-in basis, transcrib
 
 ## Requirements
 
-- Python 3.10+ (CI deploys on 3.10; the Docker image uses 3.12)
+- Python 3.10+ (CI and the live bot use 3.10; the Docker image uses 3.12)
 - [FFmpeg](https://ffmpeg.org/download.html) with the libopus encoder, on `PATH`
 - The Opus library for decoding voice: bundled with discord.py on Windows; elsewhere, install it with your package manager (for example `libopus0` on Debian/Ubuntu)
 - A Discord bot application (see [Setup](#1-create-the-discord-application))
@@ -87,7 +87,13 @@ cp .env.example .env    # then set DiscordVoiceDatabase_TOKEN
 docker compose up -d --build
 ```
 
-The image is based on Python 3.12 with FFmpeg and libopus installed. Compose points the database, recordings, and clips paths at the `bot-data`, `bot-recordings`, and `bot-clips` named volumes so they survive rebuilds, and restarts the container unless you stop it. Use `docker compose logs -f` for console output; the rotating log file is written to `/bot/logs/` inside the container. You still need to [sync slash commands](#5-sync-slash-commands) once.
+The image is based on Python 3.12 with FFmpeg and libopus installed. Compose points the database, recordings, and clips paths at the `bot-data`, `bot-recordings`, and `bot-clips` named volumes so they survive rebuilds, keeps the rotating log files in `bot-logs`, and restarts the container unless you stop it. Use `docker compose logs -f` for console output. You still need to [sync slash commands](#5-sync-slash-commands) once.
+
+Each release also publishes a prebuilt image, tagged with its version and `latest`:
+
+```bash
+docker pull ghcr.io/samelhagdev/discordvoicedatabase:latest
+```
 
 ## Configuration
 
@@ -278,35 +284,53 @@ At startup, the bot also caps discord.py's gateway reconnect backoff at about 32
 5. **Play** — If the bot is recording, the clip plays in the recording channel and recording pauses until it ends. Otherwise, the bot joins your voice channel and leaves when the clip finishes. A chime plays before and after each clip, and requests in the same server play one at a time.
 6. Clip files are deleted after delivery. Any left behind by a crash are removed at startup.
 
-## Deployment
+## Continuous integration
 
-Two GitHub Actions workflows run on every push to `main`, both on a self-hosted Windows runner.
+**`ci.yml`** runs on every pull request and every push to `main`, on GitHub-hosted runners, so code from a pull request never runs on the machine that hosts the live bot:
 
-**`python-app.yml` — Windows Scheduled Task.** The workflow lints with flake8 (syntax errors fail the build), runs the tests, and runs `scripts/verify_backoff.py`. If those pass, it:
+- **Build and test** — flake8 (syntax errors and undefined names fail the build), the tests with line and branch coverage, and `scripts/verify_backoff.py`, on Python 3.10.
+- **Docker image** — builds the image and checks that every module imports and that the schema, chimes, FFmpeg, and libopus are all present.
 
+`main` only takes changes through pull requests, and both checks must pass. **`coverage-comment.yml`** posts coverage on each pull request (updated on every push and compared with `main`), and a "coverage after merge" comment once it merges. Dependabot opens one grouped pull request a week each for pip, GitHub Actions, and the Docker base image.
+
+## Releases and deployment
+
+Merging to `main` doesn't deploy anything. The live bot runs as a Windows Scheduled Task on a self-hosted runner, and it's updated by publishing a GitHub Release. See [CHANGELOG.md](CHANGELOG.md) for what each version changed.
+
+To cut a release:
+
+1. Open a pull request that bumps the default version in `config.py` (`os.getenv("DiscordVoiceDatabase_VERSION", "X.Y.Z")`) and adds an `## X.Y.Z` entry to `CHANGELOG.md`, then merge it.
+2. Publish a GitHub Release with a new tag `vX.Y.Z` on `main`, using the changelog entry as its notes.
+
+Publishing starts two workflows:
+
+**`deploy.yml` — Windows Scheduled Task.** A GitHub-hosted job checks that the tag is on `main` and matches `config.py`, then zips the tag and records its SHA-256. The deploy job runs on the self-hosted runner in the `production` environment, which only accepts `main` and `v*` tags. It:
+
+- checks the zip against its hash and backs up the running copy to `C:\apps\DiscordVoiceDatabase\src.previous`
 - installs FFmpeg with winget if it's missing
-- copies the code to `C:\apps\DiscordVoiceDatabase\src` and installs dependencies into a Python 3.10 virtual environment
-- saves the bot's settings as machine-wide environment variables, with retention set to 365 days
-- stops the running bot, then registers and starts the `DiscordVoiceDatabase` Scheduled Task, which runs as SYSTEM, starts at boot, and restarts on failure
+- stops the bot, copies the release to `C:\apps\DiscordVoiceDatabase\src` (keeping `logs\` and any `.env`), and installs dependencies into a Python 3.10 virtual environment
+- saves the bot's settings as machine-wide environment variables, with retention set to 365 days and the version taken from the tag
+- registers and starts the `DiscordVoiceDatabase` Scheduled Task, which runs as SYSTEM, starts at boot, and restarts on failure
+- waits up to four minutes for the new version to log in to Discord and checks it's still running a minute later; if not, it restores the backup and restarts it
 
-It needs the repository secrets `DiscordVoiceDatabase_TOKEN`, `DiscordVoiceDatabase_PREFIX`, and `DiscordVoiceDatabase_INVITE_LINK`, plus `DiscordVoiceDatabase_ROLE_ID` if you use role gating.
+It needs the repository secrets `DiscordVoiceDatabase_TOKEN`, `DiscordVoiceDatabase_PREFIX`, and `DiscordVoiceDatabase_INVITE_LINK`, plus `DiscordVoiceDatabase_ROLE_ID` if you use role gating. To redeploy or roll back to an earlier release, run **Deploy** by hand from the Actions tab with that release's tag.
 
-**`docker-image.yml` — remote Docker host.** The workflow opens an SSH tunnel to a Linux VM's Docker daemon, builds the image there, and replaces the `discord-voice-database` container. It doesn't run the tests. It needs `VM_USER`, `VM_HOST`, `DOCKERHUB_USERNAME`, and `DOCKERHUB_TOKEN`, plus the token, prefix, and invite-link secrets. You can also run it manually.
+**`release-image.yml` — container image.** Builds the image from the tag and pushes it to `ghcr.io/samelhagdev/discordvoicedatabase`, tagged `X.Y.Z`, `X.Y`, and `latest`.
 
 ## Development
 
 Run the same checks as CI:
 
 ```bash
-python -m pip install pytest flake8
-flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
-python -m pytest tests -q
+python -m pip install -r requirements-dev.txt
+flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics --exclude=.venv,venv
+python -m pytest tests -q --cov
 python scripts/verify_backoff.py
 ```
 
-The tests don't need network access or a bot token. They cover date parsing, the jitter buffer, database queries (segments, favorites, and retention), cleanup path safety, and config parsing. CI runs them on the live deploy server, so `tests/conftest.py` fails any test that touches the configured database, recordings, or clips paths. Use pytest's `tmp_path` instead.
+The tests don't need network access or a bot token. They cover date parsing, the jitter buffer, database queries (segments, favorites, and retention), cleanup path safety, and config parsing. `tests/conftest.py` fails any test that touches the configured database, recordings, or clips paths, so running the tests on a machine that hosts the bot can't damage its data. Use pytest's `tmp_path` instead.
 
-Dependencies are pinned in `requirements.txt` because every push to `main` redeploys the bot, and the recorder and reconnect patch use discord.py internals. To upgrade, bump the pins, run the checks above, and smoke-test a recording.
+Dependencies are pinned in `requirements.txt` because every release installs exactly those versions on the live bot, and the recorder and reconnect patch use discord.py internals. Dependabot proposes upgrades weekly; before merging one that touches discord.py, discord-ext-voice-recv, or davey, smoke-test a recording.
 
 New features are planned with [Spec Kit](https://github.com/github/spec-kit). Feature specs and plans live in `specs/`, and the tooling lives in `.specify/`.
 

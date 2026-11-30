@@ -1,6 +1,7 @@
-# Pinned: CI reinstalls these and restarts the live bot on every push to main,
-# and utils/reconnect.py + recording/recorder.py both use discord.py internals.
-# To upgrade: bump, run pytest and scripts/verify_backoff.py, smoke-test recording.
+# Pinned: every release reinstalls exactly these on the live bot, and
+# utils/reconnect.py + recording/recorder.py both use discord.py internals.
+# Dependabot proposes upgrades weekly; before merging one that touches discord.py,
+# discord-ext-voice-recv or davey, smoke-test a recording locally.
 
 aiohttp==3.12.15
 aiosqlite==0.21.0

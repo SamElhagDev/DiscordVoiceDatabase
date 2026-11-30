@@ -14,10 +14,11 @@ services:
       - bot-data:/bot/data
       - bot-recordings:/bot/recordings
       - bot-clips:/bot/clips
-      # Log file (optional, bind mount)
-      - ./discord.log:/bot/discord.log
+      # Rotating log files (the bot writes them to logs/ beside bot.py)
+      - bot-logs:/bot/logs
 
 volumes:
   bot-data:
   bot-recordings:
   bot-clips:
+  bot-logs:
