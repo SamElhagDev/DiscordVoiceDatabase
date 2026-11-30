@@ -179,6 +179,13 @@ def davey(monkeypatch):
     monkeypatch.setattr(rec, "_davey", SimpleNamespace(MediaType=SimpleNamespace(audio="audio")))
 
 
+@pytest.fixture
+def long_uptime(monkeypatch):
+    """The DAVE log rate limit starts from monotonic 0.0, so on a host booted under a
+    minute ago (a fresh CI runner) the first line is suppressed. Pin a later clock."""
+    monkeypatch.setattr(rec.time, "monotonic", lambda: 10_000.0)
+
+
 class TestDave:
     def test_passthrough_leaves_bytes_alone(self, davey):
         sink, out = _sink(_Dave(passthrough=True))
@@ -190,7 +197,7 @@ class TestDave:
         sink.write(_user(), _data(opus=b"a"))
         assert out == [b"Rda"]
 
-    def test_decrypt_failure_falls_back_to_raw_bytes_and_logs(self, davey, caplog):
+    def test_decrypt_failure_falls_back_to_raw_bytes_and_logs(self, davey, long_uptime, caplog):
         caplog.set_level(logging.DEBUG, logger="discord_bot")
         sink, out = _sink(_Dave(fail=True))
         sink.write(_user(), _data(opus=b"a"))
@@ -199,7 +206,7 @@ class TestDave:
         assert caplog.text.count("DAVE fallback") == 1
         assert "unencrypted" in caplog.text
 
-    def test_non_unencrypted_errors_are_logged_verbatim(self, davey, caplog):
+    def test_non_unencrypted_errors_are_logged_verbatim(self, davey, long_uptime, caplog):
         caplog.set_level(logging.DEBUG, logger="discord_bot")
         sink, _ = _sink()
         sink._log_dave_fallback(1, ValueError("NoValidCryptorFound"))
